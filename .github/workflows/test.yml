@@ -1,8 +1,8 @@
 # ============================================================
-# test.yml: push·PR 시 Go 모듈마다 go test 를 돌고 발행 목록·서드파티 고지문 정합을 검사한다.
+# test.yml: push·PR 시 Go 모듈마다 go test 를 돌고 발행 목록·서드파티 고지문 정합과 드라이버 설치기 셸 시험을 검사한다.
 # 상세: 모듈마다 go.mod 의 go 지시문이 달라 matrix 로 전개해 setup-go 가 읽는다. 새 모듈을
 #       추가하면 이 목록과 notices 작업의 모듈 목록도 같이 더해야 한다 — 안 그러면 그 모듈을 아무도 안 부른다.
-# 생성일: 2026-10-05 | 수정일: 2026-10-13
+# 생성일: 2026-10-05 | 수정일: 2026-11-29
 # ============================================================
 name: Tests
 
@@ -94,3 +94,37 @@ jobs:
       - name: make test
         run: |
           make -C driver-installer/nvidia test
+
+  # Furiosa 설치기 시험. 설치기 디렉터리의 *_test.sh 와 driver-installer/ 바로 아래의 공용 시험(Furiosa 설치 판단 함수,
+  # 세 벤더 사본이 같은 마커 이관 함수)을 함께 돈다.
+  furiosa-installer-shell:
+    name: furiosa installer shell tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v5
+
+      - name: bash -n
+        run: |
+          for f in driver-installer/furiosa/*.sh driver-installer/*.sh; do bash -n "$f"; done
+
+      - name: make test
+        run: |
+          make -C driver-installer/furiosa test
+          bash driver-installer/install-decision_test.sh
+          bash driver-installer/marker-migrate_test.sh
+
+  tenstorrent-installer-shell:
+    name: tenstorrent installer shell tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v5
+
+      - name: bash -n
+        run: |
+          for f in driver-installer/tenstorrent/*.sh; do bash -n "$f"; done
+
+      - name: make test
+        run: |
+          make -C driver-installer/tenstorrent test
