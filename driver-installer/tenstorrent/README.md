@@ -1,4 +1,4 @@
-<!-- README.md: Tenstorrent tt-kmd 컨테이너화 드라이버 설치기 사용법 | 생성일: 2026-04-22 | 수정일: 2026-10-11 -->
+<!-- README.md: Tenstorrent tt-kmd 컨테이너화 드라이버 설치기 사용법 | 생성일: 2026-04-22 | 수정일: 2026-11-29 -->
 
 # Tenstorrent tt-kmd 드라이버 컨테이너
 
@@ -55,6 +55,11 @@ ls /dev/tenstorrent/
 | `TT_KMD_VERSION` | `1.0` | DKMS 빌드 시 사용할 tt-kmd 버전 |
 | `TT_KMD_REPO` | `https://github.com/tenstorrent/tt-kmd` | 소스 클론 URL |
 | `DEBUG` | `0` | `1`이면 `set -x` 활성화 |
+| `SKIP_ON_PASSTHROUGH` | `true` | Tenstorrent 장치가 모두 `vfio-pci`(passthrough)에 묶여 있으면 설치 보류(마커 `passthrough-skip`, job 모드는 exit 0). `false`면 그대로 설치 |
+
+DKMS 경로는 호스트에 없는 `dkms`·`build-essential`·실행 커널 헤더를 apt 로 설치한 뒤(잠금 파일은 지우지 않고 기다립니다.
+설치 뒤 needrestart 가 호스트 서비스를 재시작하지 않도록 `NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l` 로 설치합니다)
+헤더가 있는 모든 설치 커널에 모듈을 빌드·설치합니다. 모듈 로드는 실행 커널에서만 합니다.
 
 ## 빌드 & 배포
 

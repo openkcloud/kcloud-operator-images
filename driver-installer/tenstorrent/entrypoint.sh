@@ -3,9 +3,10 @@
 # entrypoint.sh: Tenstorrent tt-kmd 드라이버 설치 (DaemonSet + install Job 겸용)
 # 상세: 이미지에 baked 된 tt-kmd 소스(air-gap)를 DKMS 로 빌드/설치 → modprobe →
 #       RUN_MODE=job 이면 self-check 후 exit 0, daemonset 이면 상시 헬스 루프.
-#       노드 커널용 prebuilt .ko 가 이미지에 있으면 DKMS 없이 그 모듈을 설치한다.
-#       안전장치: ALLOW_DOWNGRADE / VERSION_SOURCE=Host / idempotent skip.
-# 생성일: 2026-04-22 | 수정일: 2026-09-22
+#       노드 커널용 prebuilt .ko 가 이미지에 있으면 DKMS 없이 그 모듈을 설치한다. DKMS 는 헤더가 있는 모든 설치 커널에
+#       빌드하고(로드는 실행 커널만), 호스트에 없는 dkms·컴파일러(gcc·make → build-essential)·헤더는 apt 로 설치한다.
+#       안전장치: SKIP_ON_PASSTHROUGH / ALLOW_DOWNGRADE / VERSION_SOURCE=Host / idempotent skip.
+# 생성일: 2026-04-22 | 수정일: 2026-11-29
 # ============================================================
 set -euo pipefail
 [[ "${DEBUG:-0}" == "1" ]] && set -x
@@ -19,15 +20,11 @@ log_error() { echo "[ERR]   $*" >&2; }
 
 MARKER_DIR="/var/lib/kcloud-operator"
 
-# 마커 디렉터리 개명 이관(npu-operator → kcloud-operator). 1회 수행되고 멱등이다.
-# 아래 어떤 MARKER_DIR 사용보다 먼저 와야 한다.
-# shellcheck source=/dev/null
-. /usr/local/bin/marker-migrate.sh
-migrate_marker_dir "${MARKER_DIR}"
-
 # RUN_MODE: daemonset(기본)=상주 healthcheck 루프, job=설치 후 exit 0.
 RUN_MODE="${RUN_MODE:-daemonset}"
 # 안전장치 env (기본값 = 기존 동작 보존)
+#   SKIP_ON_PASSTHROUGH (기본 true): Tenstorrent 장치가 모두 vfio-pci(passthrough)에 묶여 있으면 설치 보류(NVIDIA·Furiosa 와 같은 규칙)
+SKIP_ON_PASSTHROUGH="${SKIP_ON_PASSTHROUGH:-true}"
 ALLOW_DOWNGRADE="${ALLOW_DOWNGRADE:-false}"
 VERSION_SOURCE="${VERSION_SOURCE:-Policy}"
 
@@ -104,6 +101,127 @@ unload_old() {
   return 0
 }
 
+# 호스트 PCI 를 순회하며 Tenstorrent(0x1e52) 장치의 "<total> <installable>" 개수를 낸다. installable 은 vfio-pci 가 아닌
+#   (tenstorrent·미바인딩) 장치 수다. 집계는 ns 한 번(호스트 mount namespace)에서 한다.
+tt_device_bindings() {
+  ns 'total=0; installable=0
+    for d in /sys/bus/pci/devices/*/; do
+      [ "$(cat "${d}vendor" 2>/dev/null)" = "0x1e52" ] || continue
+      total=$((total+1))
+      bound=""
+      [ -L "${d}driver" ] && bound="$(basename "$(readlink "${d}driver")")"
+      [ "$bound" = "vfio-pci" ] || installable=$((installable+1))
+    done
+    echo "$total $installable"'
+}
+
+# tt_has_installable_device: 설치 대상 장치가 있으면 0 — vfio-pci 가 아닌 장치가 하나라도 있거나 장치가 아예 없는 노드(가드 미적용).
+#   장치가 있는데 모두 vfio-pci(passthrough)에 묶였으면 1.
+tt_has_installable_device() {
+  local total=0 installable=0
+  read -r total installable <<< "$(tt_device_bindings 2>/dev/null | tail -n1)" || true
+  [[ "${total:-0}" =~ ^[0-9]+$ ]] || total=0
+  [[ "${installable:-0}" =~ ^[0-9]+$ ]] || installable=0
+  (( total == 0 || installable > 0 ))
+}
+
+# tt_apt_wait: 호스트 dpkg/apt 잠금이 풀릴 때까지 2초 간격으로 최대 180회(360초) 기다린다. 잠금 파일은 지우지 않는다 — 잡은 apt 가
+#   도는 중에 지우면 두 프로세스가 dpkg 상태를 함께 써 깨진다. 시간이 넘으면 잠금을 잡은 프로세스를 사유로 오류 로그에 남기고 1.
+tt_apt_wait() {
+  local holders
+  if holders="$(ns '
+    locks="/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock"
+    for i in $(seq 1 180); do
+      fuser $locks >/dev/null 2>&1 || exit 0
+      sleep 2
+    done
+    for l in $locks; do
+      p="$(fuser "$l" 2>/dev/null | xargs)"
+      [ -z "$p" ] || echo "$l: $(ps -o pid=,comm= -p "${p// /,}" 2>/dev/null | xargs)"
+    done
+    exit 1')"; then
+    return 0
+  fi
+  log_error "dpkg/apt 잠금이 360초 넘게 풀리지 않았다(잡은 프로세스: $(printf '%s' "${holders:-확인 불가}" | paste -sd';' -)) — 잠금 파일은 지우지 않는다, 그 작업이 끝난 뒤 다시 시도한다"
+  return 1
+}
+
+# tt_missing_build_pkgs <커널>: DKMS 빌드에 필요한데 호스트에 없는 패키지를 낸다 — dkms, build-essential(gcc·make 가 없을 때. 메타
+#   패키지 자체는 빌드에 필요 없고, dkms 가 있는 노드는 gcc·make 가 있어도 build-essential 이 없을 수 있다), 그 커널의 헤더(커널
+#   build 디렉터리도 linux-headers 패키지도 없을 때). 모두 있으면 빈 출력. command -v 는 이름 하나씩 본다(여러 이름은 하나만 있어도 0).
+tt_missing_build_pkgs() {
+  local k="$1" out=""
+  ns "command -v dkms >/dev/null 2>&1" || out="dkms"
+  ns "command -v gcc >/dev/null 2>&1 && command -v make >/dev/null 2>&1" || out="${out:+${out} }build-essential"
+  if ! ns "[ -d /lib/modules/${k}/build ]" && ! ns "dpkg -s linux-headers-${k} >/dev/null 2>&1"; then
+    out="${out:+${out} }linux-headers-${k}"
+  fi
+  printf '%s' "${out}"
+}
+
+# ensure_tt_build_tools <커널>: 빠진 빌드 도구·헤더를 호스트 apt 로 설치한다(새 노드는 dkms 가 없어 "dkms: command not found" 로
+#   실패했다). 새 노드는 apt 목록이 비어 있을 수 있어 먼저 갱신한다. 잠금은 기다린다. 설치가 실패해도 dkms·헤더가 있으면(빠진 것이
+#   build-essential 뿐) 경고하고 빌드를 시도한다 — gcc·make 가 정말 없으면 DKMS 빌드가 그 사유로 실패한다. 설치는
+#   NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l 환경에서 한다 — Ubuntu 24.04 의 needrestart 는 설치 뒤 호스트 서비스(containerd·
+#   networkd·resolved·ssh 등)를 재시작해 노드의 컨테이너 런타임과 이름 해석을 끊는다(변수는 호스트 apt 프로세스의 환경에 있어야 훅이 읽는다).
+#   억제는 재시작 판정을 미룰 뿐이다 — 억제된 실행은 훅이 /run/needrestart/unpacked 표식을 지우지 않으므로, 억제 없이 도는 다음 apt 실행
+#   (unattended-upgrades·관리자)이 재시작을 판정한다(재부팅하면 표식이 사라진다).
+#   반환: 0 다 있음·설치함·build-essential 만 실패, 1 잠금 대기 실패·dkms·헤더 설치 실패(사유는 로그).
+ensure_tt_build_tools() {
+  local pkgs left
+  pkgs="$(tt_missing_build_pkgs "$1")"
+  [[ -n "${pkgs}" ]] || return 0
+  log_info "호스트에 없는 DKMS 빌드 도구 설치: ${pkgs}"
+  tt_apt_wait || return 1
+  ns "apt-get update -y" || log_warn "apt-get update 실패 — 있는 목록으로 설치를 시도한다"
+  tt_apt_wait || return 1
+  if ! ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y --no-install-recommends ${pkgs}"; then
+    left="$(tt_missing_build_pkgs "$1")"
+    if [[ -z "${left}" || "${left}" == "build-essential" ]]; then
+      log_warn "DKMS 빌드 도구 설치 실패: ${pkgs} — dkms·헤더는 있어 빌드를 시도한다${left:+(gcc·make 가 없으면 빌드가 실패한다)}"
+      return 0
+    fi
+    log_error "DKMS 빌드 도구 설치 실패: ${pkgs} — 노드 apt 저장소 접근을 확인한다(빠진 것: ${left})"
+    return 1
+  fi
+}
+
+# tt_header_kernels: 헤더가 있는(/lib/modules/<커널>/build 가 디렉터리인) 설치 커널을 한 줄에 하나 낸다.
+tt_header_kernels() {
+  ns 'for d in /lib/modules/*/; do [ -d "${d}build" ] && basename "$d"; done; true'
+}
+
+# tt_dkms_build_install <버전> <커널>: 그 커널용 tenstorrent DKMS 모듈을 빌드·설치한다(로드하지 않는다). 실패면 make.log 꼬리를 남기고 1.
+tt_dkms_build_install() {
+  local ver="$1" k="$2"
+  if ! ns "dkms build -m tenstorrent -v ${ver} -k ${k}"; then
+    log_error "DKMS 빌드 실패 (tenstorrent/${ver}, kernel ${k})"
+    ns "find /var/lib/dkms/tenstorrent/${ver} -name make.log 2>/dev/null -exec tail -n 60 {} \\;" || true
+    return 1
+  fi
+  if ! ns "dkms install -m tenstorrent -v ${ver} -k ${k} --force"; then
+    log_error "DKMS install 실패 (tenstorrent/${ver}, kernel ${k})"
+    return 1
+  fi
+}
+
+# tt_dkms_install_all <버전> <실행 커널>: 같은 버전의 DKMS 잔재를 지우고 다시 add 한 뒤 헤더가 있는 모든 설치 커널에 build·install
+#   한다(로드하지 않는다). 실행 커널만 빌드하면 이미 설치된 다음 부팅 커널에는 모듈이 없다 — 옛 버전 DKMS 는 unload_old 가 모든
+#   커널에서 지우므로 재부팅 뒤 장치가 사라진다. 실행 커널의 실패만 1 이고 다른 커널은 경고한다(그 커널로 부팅하면 설치 Job 이
+#   다시 빌드한다).
+tt_dkms_install_all() {
+  local ver="$1" kver="$2" k kernels=()
+  ns "dkms remove -m tenstorrent -v ${ver} --all 2>/dev/null || true"
+  ns "dkms add -m tenstorrent -v ${ver} 2>/dev/null || true"
+  tt_dkms_build_install "${ver}" "${kver}" || return 1
+  mapfile -t kernels < <(tt_header_kernels)
+  for k in "${kernels[@]}"; do
+    [[ -n "${k}" && "${k}" != "${kver}" ]] || continue
+    log_info "설치된 다른 커널 ${k} 에도 tenstorrent ${ver} 빌드"
+    tt_dkms_build_install "${ver}" "${k}" || log_warn "커널 ${k} 용 tenstorrent ${ver} 빌드 실패 — 그 커널로 부팅하면 모듈이 없다"
+  done
+}
+
 # baked tt-kmd 소스를 DKMS 로 빌드/설치 (air-gap: 런타임 clone 없음).
 install_tt_dkms() {
   local ver="$1" kver
@@ -144,30 +262,16 @@ install_tt_dkms() {
     return 1
   fi
 
-  # 커널 헤더 확인 (없으면 apt 시도 — air-gap 이면 실패해도 이미 존재 시 빌드 진행)
-  if ! ns "[ -d /lib/modules/${kver}/build ]" && ! ns "dpkg -s linux-headers-${kver} >/dev/null 2>&1"; then
-    log_info "linux-headers-${kver} 부재 — apt 설치 시도"
-    ns "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-headers-${kver}" \
-      || log_warn "linux-headers-${kver} 설치 실패 — 기존 헤더로 빌드 시도"
-  fi
+  # 실행 커널용 빌드 도구(dkms·build-essential)와 헤더가 호스트에 없으면 apt 로 설치한다. 다 있으면(air-gap 포함) apt 를 부르지 않는다.
+  ensure_tt_build_tools "${kver}" || return 1
 
   # baked 소스 → host /usr/src (컨테이너 /usr/src 는 host bind-mount 이므로 host 에 반영됨)
   log_info "baked tt-kmd ${ver} 소스를 ${src_host} 로 전개"
   rm -rf "${src_host}"
   cp -a "${src_baked}" "${src_host}"
 
-  # 동일 버전 DKMS 잔재 정리 후 add/build/install
-  ns "dkms remove -m tenstorrent -v ${ver} --all 2>/dev/null || true"
-  ns "dkms add -m tenstorrent -v ${ver} 2>/dev/null || true"
-  if ! ns "dkms build -m tenstorrent -v ${ver} -k ${kver}"; then
-    log_error "DKMS 빌드 실패 (tenstorrent/${ver}, kernel ${kver})"
-    ns "find /var/lib/dkms/tenstorrent/${ver} -name make.log 2>/dev/null -exec tail -n 60 {} \\;" || true
-    return 1
-  fi
-  if ! ns "dkms install -m tenstorrent -v ${ver} -k ${kver} --force"; then
-    log_error "DKMS install 실패 (tenstorrent/${ver})"
-    return 1
-  fi
+  # 헤더가 있는 모든 설치 커널에 빌드·설치하고, 로드는 실행 커널에서만 한다.
+  tt_dkms_install_all "${ver}" "${kver}" || return 1
   ns "modprobe tenstorrent" || {
     log_error "DKMS install 후 modprobe tenstorrent 실패"
     ns "dmesg 2>/dev/null | grep -i tenstorrent | tail -20" || true
@@ -183,6 +287,17 @@ health_check() {
   return 0
 }
 
+# 시험 전용 진입점: 함수 정의만 필요할 때 여기서 멈춘다(아래 marker-migrate source·main 미실행). 함수는 모두 이 위에 둔다.
+if [[ "${ENTRYPOINT_LIB_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+# 마커 디렉터리 개명 이관(npu-operator → kcloud-operator). 1회 수행되고 멱등이다.
+# 아래 어떤 MARKER_DIR 사용보다 먼저 와야 한다.
+# shellcheck source=/dev/null
+. /usr/local/bin/marker-migrate.sh
+migrate_marker_dir "${MARKER_DIR}"
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -193,6 +308,22 @@ ns "mkdir -p ${MARKER_DIR}"
 if [[ -z "${TARGET_VERSION}" ]]; then
   log_error "TT_KMD_VERSION(baked) 미설정 — 이미지 빌드 오류"
   exit 1
+fi
+
+# --- PASSTHROUGH GUARD ---
+# 호스트의 Tenstorrent 장치가 모두 vfio-pci(passthrough)에 묶인 노드면 드라이버 설치를 보류한다. 장치가 없는 노드는 가드를
+# 적용하지 않는다(종전 동작). vfio-pci 가 아닌 장치가 하나라도 있으면 그대로 설치한다.
+if [[ "${SKIP_ON_PASSTHROUGH}" != "false" ]] && ! tt_has_installable_device; then
+  log_info "모든 Tenstorrent 장치가 vfio-pci(passthrough) 바인딩 — 드라이버 설치 보류"
+  ns "touch ${MARKER_DIR}/passthrough-skip" || true
+  ns "touch ${MARKER_DIR}/driver.ready" || true
+  touch /tmp/driver-ready
+  if [[ "${RUN_MODE}" == "job" ]]; then
+    log_info "RUN_MODE=job + passthrough skip — 설치 대상 없음, exit 0"
+    exit 0
+  fi
+  log_info "passthrough 노드 — idle 루프 진입 (드라이버 설치/모듈 로드 미수행)"
+  while true; do sleep "${HEALTH_CHECK_INTERVAL:-30}"; done
 fi
 if [[ -n "${DRIVER_VERSION}" && "${DRIVER_VERSION}" != "${TARGET_VERSION}" ]]; then
   log_warn "DIP DRIVER_VERSION(${DRIVER_VERSION}) != baked TT_KMD_VERSION(${TARGET_VERSION}) — baked 버전으로 진행"

@@ -4,7 +4,7 @@
 #       버전별 태그 <kmd>-vN (images.yaml 규약, 예: 2.11.0-v1).
 #       build-precompiled 는 커널 하나의 prebuilt .ko 를 함께 굽는다(태그 <kmd>-k<kernel>-vN).
 #       자체 미러는 REGISTRY=<자체 미러>/kcloud make ... 로 덮어쓴다.
-# 생성일: 2026-04-22 | 수정일: 2026-10-11
+# 생성일: 2026-04-22 | 수정일: 2026-11-29
 # ============================================================
 
 REGISTRY  ?= ghcr.io/openkcloud
@@ -16,7 +16,7 @@ TT_KMD_GIT_TAG ?= ttkmd-$(TT_KMD_VERSION)
 IMAGE_TAG      ?= $(TT_KMD_VERSION)-v1
 IMG            ?= $(REGISTRY)/$(REPO):$(IMAGE_TAG)
 
-.PHONY: all build push build-all build-precompiled help
+.PHONY: all build push build-all build-precompiled test help
 
 all: build
 
@@ -44,6 +44,16 @@ build-precompiled:
 	  --build-arg PREBUILD_KERNEL=$(KERNEL) \
 	  --label org.kcloud.prebuild-kernel=$(KERNEL) \
 	  -t $(REGISTRY)/$(REPO):$(TT_KMD_VERSION)-k$(KERNEL)-v1 .
+
+## test: 이 디렉터리의 *_test.sh 를 모두 돌린다(하나라도 실패하면 실패)
+test:
+	@fail=0; \
+	for t in *_test.sh; do \
+	  echo "=== $$t ==="; \
+	  bash "$$t" || { echo "FAILED: $$t"; fail=1; }; \
+	done; \
+	if [ "$$fail" -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi; \
+	echo "ALL TESTS OK"
 
 ## help: 타겟 목록
 help:
