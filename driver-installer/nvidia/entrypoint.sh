@@ -4,7 +4,7 @@
 # 상세: Host namespace(nsenter)에서 GPU 드라이버를 설치하고, MANAGE_CONTAINER_TOOLKIT=true 일
 #       때만 nvidia-ctk·containerd/docker 런타임도 구성한다. 사전 컴파일 모듈이 동봉돼 있으면
 #       정합성을 fail-closed 로 확인한 뒤 DKMS 대신 그 모듈을 host 에 설치한다.
-# 생성일: 2026-04-17 | 수정일: 2026-11-16
+# 생성일: 2026-04-17 | 수정일: 2026-11-29
 # ============================================================
 set -Eeuo pipefail
 [[ "${DEBUG:-0}" == "1" ]] && set -x
@@ -13,6 +13,14 @@ set -Eeuo pipefail
 # Host namespace helper
 # ============================================================================ #
 ns() { nsenter --target 1 --mount --uts --ipc --net --pid -- bash -lc "$*"; }
+
+# 호스트에서 패키지를 설치·설정·제거하는 명령(apt-get install·purge·--fix-broken, dpkg -i·--configure·--remove, ubuntu-drivers autoinstall)의
+#   환경. needrestart 의 apt 훅(/etc/apt/apt.conf.d/99needrestart 의 DPkg::Post-Invoke → /usr/lib/needrestart/apt-pinvoke)은
+#   NEEDRESTART_SUSPEND 가 있으면 needrestart 를 부르지 않고, NEEDRESTART_MODE=l 은 부르더라도 재시작 없이 목록만 낸다. Ubuntu 24.04 의 기본은 자동
+#   재시작이라 설치 도중 containerd·systemd-resolved 등이 재시작된다. 훅은 그 명령을 부른 호스트 apt-get 의 환경을 물려받으므로 ns 명령 줄에
+#   붙인다(dpkg 를 직접 부르는 명령도 같은 꼴로 둔다). 억제는 재시작 판정을 미룰 뿐이다 — 억제된 실행은 훅이 /run/needrestart/unpacked 표식을 지우지
+#   않으므로, 억제 없이 도는 다음 apt 실행(unattended-upgrades·관리자)이 재시작을 판정한다(재부팅하면 표식이 사라진다).
+HOST_PKG_ENV="DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l"
 
 log_info()  { echo "[INFO] $*"; }
 log_warn()  { echo "[WARN] $*" >&2; }
@@ -67,7 +75,10 @@ install_prebuilt_onto_host() {
 
   log_info "구운 사용자 공간과 모듈을 host 로 설치 (${k})"
   apt_wait || { log_error "apt/dpkg 잠금 대기 실패(prebuilt)"; return 1; }
-  ns "DEBIAN_FRONTEND=noninteractive dpkg -i ${stage}/*.deb" || {
+  # 사전 컴파일은 apt 고정을 쓰지 않는다. 앞선 apt 설치가 남긴 고정 파일이 다른 버전을 가리키면 노드 apt 가 여기서 깐
+  # 사용자 공간을 그 버전으로 옮기므로 지운다.
+  apply_driver_pin "" || log_warn "남은 apt 고정 파일(${NVIDIA_PIN_FILE}) 삭제 실패 — 노드 apt 가 사용자 공간을 옮길 수 있다"
+  ns "${HOST_PKG_ENV} dpkg -i ${stage}/*.deb" || {
     log_error "prebuilt dpkg -i 실패 (${k}) — 잔재를 정리하고 실패를 반환한다"
     ver="$(prebuilt_ko_version "${k}" 2>/dev/null || true)"
     ns "$(nvidia_prebuilt_cleanup_cmd "${major}" "${k}" "${ver}")" || true
@@ -77,25 +88,34 @@ install_prebuilt_onto_host() {
   return 0
 }
 
-# nvidia_upstream_ver <버전문자열>: epoch·debian revision 을 떼고 major.minor.patch 만 출력.
-#   "580.178.04-0ubuntu0.22.04.1" → "580.178.04", "580.126.09" → "580.126.09". 못 뽑으면 빈 문자열.
+# nvidia_upstream_ver <버전문자열>: epoch·debian revision 을 떼고 업스트림 버전(x.y·x.y.z·x.y.z.w)만 출력.
+#   "580.178.04-0ubuntu0.22.04.1" → "580.178.04", "1:580.126.09-0ubuntu1" → "580.126.09", "595.84" → "595.84".
+#   major 만 적은 값(580)이나 버전 꼴이 아닌 값은 빈 문자열. 늘 0 을 돌려준다.
 nvidia_upstream_ver() {
-  printf '%s\n' "$1" | grep -oP '^[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+  local v="${1:-}"
+  v="${v#*:}"
+  v="${v%%-*}"
+  [[ "${v}" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] && printf '%s\n' "${v}"
+  return 0
 }
 
-# parse_nvrm_version: /proc/driver/nvidia/version 내용을 stdin 으로 받아 드라이버 버전을 낸다.
-#   라벨 바로 뒤에서 숫자를 기대하는 정규식은 실제 형식과 맞지 않는다 — 라벨과 버전 사이에
-#   "NVIDIA UNIX x86_64 Kernel Module" 같은 문구가 더 있어 빈 값을 낸다. 그 문구를 건너뛰는
-#   형식을 먼저 시도하고, 안 되면 느슨한 형식으로 되돌아간다. X.Y·X.Y.Z·X.Y.Z.W 를 모두 받는다.
-#   같은 파서가 entrypoint-v17.sh 에도 있다(이미지는 hostnamespace 로 위임만 해 거기선 실행되지
-#   않으므로 다시 둔다). 버전을 못 뽑으면 빈 출력과 비0 을 낸다.
+# parse_nvrm_version: /proc/driver/nvidia/version 내용을 stdin 으로 받아 드라이버 버전을 낸다. "NVRM version:" 줄에서
+#   버전 꼴(X.Y·X.Y.Z·X.Y.Z.W)인 첫 낱말을 고른다 — 라벨과 버전 사이 문구가 모듈 계열마다 다르다(proprietary
+#   "NVIDIA UNIX x86_64 Kernel Module  580.126.09", open "NVIDIA UNIX Open Kernel Module for x86_64  595.84").
+#   입력은 끝까지 읽는다(앞 명령이 SIGPIPE 로 끝나지 않게). 버전을 못 뽑으면 빈 출력과 비0 을 낸다.
+#   entrypoint-v17.sh·healthcheck-v17.sh 의 옛 사본은 휴면 경로(containerized)라 바꾸지 않는다.
 parse_nvrm_version() {
-  local text v
-  text="$(cat)"
-  v=$(printf '%s\n' "${text}" | grep -oP 'NVRM version:\s+NVIDIA UNIX[^/]*Kernel Module\s+\K[0-9]+(\.[0-9]+)+' | head -n1 || true)
-  [[ -n "${v}" ]] || v=$(printf '%s\n' "${text}" | grep -oP 'NVRM version:[^0-9]*\K[0-9]+(\.[0-9]+)+' | head -n1 || true)
+  local v
+  v="$(awk '!v && /NVRM version:/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+(\.[0-9]+)+$/) { v = $i; break } }
+            END { if (v != "") print v }')"
   [[ -n "${v}" ]] || return 1
   printf '%s\n' "${v}"
+}
+
+# nvrm_flavor: /proc/driver/nvidia/version 내용을 stdin 으로 받아 로드된 커널 모듈 계열을 낸다 — "NVRM version:" 줄에 "Open Kernel Module"
+#   이 있으면 open, 없으면 proprietary. NVRM 줄이 없으면 빈 출력. 입력은 끝까지 읽는다. 늘 0 을 돌려준다.
+nvrm_flavor() {
+  awk '!f && /NVRM version:/ { f = /Open Kernel Module/ ? "open" : "proprietary" } END { if (f != "") print f }'
 }
 
 # nvidia_prebuilt_coherent <동봉모듈버전> <정책DRIVER_VERSION>: 사전 컴파일 설치 전에 부르는
@@ -133,7 +153,7 @@ nvidia_prebuilt_cleanup_cmd() {
            "nvidia-firmware-${major}-${ver}"; do
     out="${out} ${p}"
   done
-  printf '%s\n' "dpkg --remove --force-remove-reinstreq${out} 2>/dev/null || true; DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-broken || true"
+  printf '%s\n' "${HOST_PKG_ENV} dpkg --remove --force-remove-reinstreq${out} 2>/dev/null || true; ${HOST_PKG_ENV} apt-get install -y --fix-broken || true"
 }
 
 # prebuilt_ko_version <kernel>: 이미지에 동봉된 그 커널용 nvidia.ko 의 modinfo version 을 출력한다.
@@ -152,31 +172,46 @@ prebuilt_ko_version() {
 # apt / dpkg helpers — apt_wait 는 설치 전 점검(preflight.sh)과 설치 단계가 함께 부르므로 ENTRYPOINT_LIB_ONLY 가드 앞에 둔다(나머지는 설치 단계용)
 # ============================================================================ #
 
-# apt_wait: host 의 dpkg/apt 잠금이 풀릴 때까지 2초 간격으로 최대 180회 기다린다(풀리면 0, 시간 초과면 오류를 적고 1).
-#   apt 를 부르는 모든 경로(설치·고정 설치·사전 컴파일 설치·설치 전 점검)가 먼저 부르며, host 를 건드리므로 시험은 가짜로 덮는다.
+# apt_wait: host 의 dpkg/apt 잠금이 풀릴 때까지 2초 간격으로 최대 180회(360초) 기다린다. 풀리면 0. 시간이 넘으면 잠금을 잡은
+#   프로세스를 사유로 APT_WAIT_MSG 와 오류 로그에 남기고 1. 잠금 파일은 지우지 않는다 — 잡은 apt 가 도는 중에 지우면 두
+#   프로세스가 dpkg 상태를 함께 써 깨진다. apt 를 부르는 모든 경로(설치·고정 설치·사전 컴파일 설치·설치 전 점검)가 먼저
+#   부르며, host 를 건드리므로 시험은 가짜로 덮는다(host-safety_test.sh 는 가짜 fuser 로 실제 본문을 돌린다).
 apt_wait() {
-  ns "bash -lc '
-    for i in {1..180}; do
-      if ! fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 \
-         && ! fuser /var/lib/dpkg/lock >/dev/null 2>&1 \
-         && ! fuser /var/lib/apt/lists/lock >/dev/null 2>&1; then
-        exit 0
-      fi
+  local holders
+  if holders="$(ns '
+    locks="/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock"
+    for i in $(seq 1 180); do
+      fuser $locks >/dev/null 2>&1 || exit 0
       sleep 2
     done
-    echo \"[ERR] dpkg/apt lock held too long\" >&2
-    exit 1
-  '"
+    for l in $locks; do
+      p="$(fuser "$l" 2>/dev/null | xargs)"
+      [ -z "$p" ] || echo "$l: $(ps -o pid=,comm= -p "${p// /,}" 2>/dev/null | xargs)"
+    done
+    exit 1')"; then
+    return 0
+  fi
+  APT_WAIT_MSG="dpkg/apt 잠금이 360초 넘게 풀리지 않았다(잡은 프로세스: $(printf '%s' "${holders:-확인 불가}" | paste -sd';' -)) — 잠금 파일은 지우지 않는다, 그 작업이 끝난 뒤 다시 시도한다"
+  log_error "${APT_WAIT_MSG}"
+  return 1
 }
 
+# apt_update: 잠금을 기다리지 못하면 사유를 종료 메시지에도 남긴다(실행부의 목록 갱신 실패는 설치를 끝낸다). apt-get update 는 저장소 받기
+#   실패("W: Failed to fetch …")에도 0 으로 끝나므로 출력에 받기 실패가 없을 때만 APT_UPDATE_OK=1 로 둔다 — 정책 버전 부재 종료
+#   (EXIT_VERSION_UNAVAILABLE)가 이 값을 본다. 출력 문구를 읽으므로 LC_ALL=C 로 돈다.
 apt_update() {
-  apt_wait || { log_error "apt/dpkg 잠금 대기 실패"; return 1; }
-  ns "apt-get update -y" || { log_error "apt-get update failed"; return 1; }
+  local out rc=0
+  APT_UPDATE_OK=0
+  apt_wait || { write_termination_message "${APT_WAIT_MSG:-apt/dpkg 잠금 대기 실패}"; return 1; }
+  out="$(ns "LC_ALL=C apt-get update -y" 2>&1)" || rc=$?
+  printf '%s\n' "${out}"
+  [[ "${rc}" -eq 0 ]] || { log_error "apt-get update failed"; return 1; }
+  grep -qE '^(Err:|[WE]: Failed to fetch|[WE]: Some index files failed to download)' <<< "${out}" || APT_UPDATE_OK=1
 }
 
 apt_install() {
   apt_wait || { log_error "apt/dpkg 잠금 대기 실패"; return 1; }
-  ns "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $*" || return 1
+  ns "${HOST_PKG_ENV} apt-get install -y --no-install-recommends $*" || return 1
 }
 
 # ============================================================================ #
@@ -220,15 +255,230 @@ nvidia_has_installable_gpu() {
 }
 
 # ============================================================================ #
+# 설치 방식 env — 설치 경로와 설치 전 점검이 같이 쓴다.
+#   NVIDIA_MODULE_FLAVOR (기본 auto): auto 는 615 이상 계열 open, 그 밖 proprietary. open·proprietary 는 그 값.
+#   NVIDIA_APT_REPO      (기본 ubuntu): ubuntu 는 노드 Ubuntu 저장소와 graphics-drivers PPA, cuda 는 NVIDIA CUDA 저장소
+#                        (고정 패키지 nvidia-driver-pinning-<버전> 과, 전체 버전이면 CUDA 빌드 버전의 kcloud 고정 파일이 드라이버 세트를
+#                        묶는다 — 고정 패키지가 없는 옛 버전은 고정 파일만 쓴다. DRIVER_VERSION 필수).
+#   NVIDIA_ADD_PPA       (기본 true): ubuntu 저장소에서 graphics-drivers PPA 를 더할지. false 면 노드에 이미 있는 저장소만 쓴다.
+#                        cuda 는 이 값과 무관하게 PPA 를 더하지 않는다.
+# ============================================================================ #
+
+# nvidia_flavor <major>: 설치할 커널 모듈 계열(open|proprietary). 615 이상 계열은 open 모듈만 있어 auto 가 open 을 고른다.
+nvidia_flavor() {
+  case "${NVIDIA_MODULE_FLAVOR:-auto}" in
+    open|proprietary) printf '%s\n' "${NVIDIA_MODULE_FLAVOR}" ;;
+    *) if [[ "${1:-}" =~ ^[0-9]+$ ]] && (( $1 >= 615 )); then echo open; else echo proprietary; fi ;;
+  esac
+}
+
+# nvidia_flavor_differs <로드된 계열> <정책 버전>: 로드된 모듈 계열(nvrm_flavor)이 정책이 설치할 계열(nvidia_flavor <정책 major>)과 다르면 0.
+#   로드된 계열을 모르면(빈 값 — 모듈 미로드) 1. 같은 버전 건너뛰기·다운그레이드 가드·재부팅 판정이 계열 변경을 버전 변경처럼 본다.
+nvidia_flavor_differs() {
+  local want="${2:-}"
+  [[ -n "${1:-}" && "$1" != "$(nvidia_flavor "${want%%.*}")" ]]
+}
+
+# nvidia_pkg_name <이름> <major>: 계열 번호와 모듈 계열을 붙인 패키지 이름. open 이면 -open 을 붙인다
+#   (nvidia-driver 580 → nvidia-driver-580, open 이면 nvidia-driver-580-open). 메타·dkms·kernel-source 이름에 쓴다.
+#   CUDA 저장소의 590 이상 계열은 계열 번호가 없는 이름이다(nvidia-driver·nvidia-driver-open — 계열은 고정 패키지가 정한다).
+nvidia_pkg_name() {
+  local name="$1-$2"
+  if [[ "${NVIDIA_APT_REPO:-ubuntu}" == "cuda" && "${2:-}" =~ ^[0-9]+$ ]] && (( $2 >= 590 )); then name="$1"; fi
+  [[ "$(nvidia_flavor "$2")" != "open" ]] || name+="-open"
+  printf '%s\n' "${name}"
+}
+
+# nvidia_env_error: 설치 방식 env 가 받는 값이 아니면 사유 한 줄을 낸다(정상이면 빈 출력). 설치 경로와 설치 전 점검이
+#   맨 먼저 부른다 — 오타가 기본값으로 조용히 떨어지면 다른 계열의 드라이버가 깔린다.
+nvidia_env_error() {
+  local major="${DRIVER_VERSION:-}"
+  major="${major%%.*}"
+  case "${NVIDIA_MODULE_FLAVOR:-auto}" in
+    auto|open|proprietary) ;;
+    *) echo "NVIDIA_MODULE_FLAVOR=${NVIDIA_MODULE_FLAVOR} 은 받지 않는다(auto|open|proprietary)"; return 0 ;;
+  esac
+  case "${NVIDIA_APT_REPO:-ubuntu}" in
+    ubuntu|cuda) ;;
+    *) echo "NVIDIA_APT_REPO=${NVIDIA_APT_REPO} 은 받지 않는다(ubuntu|cuda)"; return 0 ;;
+  esac
+  case "${NVIDIA_ADD_PPA:-true}" in
+    true|false) ;;
+    *) echo "NVIDIA_ADD_PPA=${NVIDIA_ADD_PPA} 은 받지 않는다(true|false)"; return 0 ;;
+  esac
+  if [[ "${NVIDIA_APT_REPO:-ubuntu}" == "cuda" && ! "${major}" =~ ^[0-9]+$ ]]; then
+    echo "NVIDIA_APT_REPO=cuda 는 DRIVER_VERSION(계열 번호 또는 x.y.z)이 있어야 한다 — 그 값으로 고정 패키지 nvidia-driver-pinning-<버전> 을 고른다"
+    return 0
+  fi
+  if [[ "${NVIDIA_MODULE_FLAVOR:-auto}" == "proprietary" && "${major}" =~ ^[0-9]+$ ]] && (( major >= 615 )); then
+    echo "NVIDIA_MODULE_FLAVOR=proprietary 이지만 ${major} 계열은 open 모듈만 있다 — auto 또는 open 으로 바꾼다"
+  fi
+  return 0
+}
+
+# ============================================================================ #
+# 드라이버 패키지 저장소 — 설치 경로가 기반 도구 설치 뒤, 첫 드라이버 설치 전에 부른다(목록 갱신은 호출부가 한다).
+# ============================================================================ #
+NVIDIA_CUDA_REPO_BASE="developer.download.nvidia.com/compute/cuda/repos"
+NVIDIA_CUDA_KEYRING="cuda-keyring_1.1-1_all.deb"
+# 이 설치기가 CUDA 키링 패키지를 설치했다는 노드 표식. ubuntu 로 바꾸면 이 표식이 있을 때만 키링 패키지를 지운다(drop_cuda_apt_state).
+NVIDIA_CUDA_KEYRING_MARKER="${MARKER_DIR:-/var/lib/kcloud-operator}/nvidia.cuda-keyring.added"
+
+# nvidia_cuda_repo_release: 노드 /etc/os-release 를 CUDA 저장소 디렉터리 이름으로 낸다(22.04 → ubuntu2204, 24.04 → ubuntu2404).
+#   Ubuntu 가 아니거나 VERSION_ID 를 읽지 못하면 빈 출력과 1.
+nvidia_cuda_repo_release() {
+  local id="" ver=""
+  read -r id ver <<< "$(ns '. /etc/os-release 2>/dev/null; echo "${ID:-} ${VERSION_ID:-}"' || true)"
+  [[ "${id}" == "ubuntu" && "${ver}" =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+  printf 'ubuntu%s\n' "${ver//./}"
+}
+
+# setup_cuda_apt_source: 노드 릴리스의 CUDA 저장소(x86_64)를 apt 가 쓸 수 있게 한다. 그 주소가 이미 apt 소스에 있으면 그대로 쓴다 —
+#   같은 주소를 다른 키링(signed-by)으로 한 번 더 적으면 apt update 가 충돌로 실패한다. 없으면 NVIDIA 키링 패키지(키링·소스
+#   목록·저장소 우선순위 파일)를 노드에서 내려받아 설치한다. 반환: 0 준비됨, 1 실패(사유는 INSTALL_FAIL_MSG 와 오류 로그).
+setup_cuda_apt_source() {
+  local rel repo
+  if ! rel="$(nvidia_cuda_repo_release)"; then
+    INSTALL_FAIL_MSG="NVIDIA_APT_REPO=cuda: 노드 OS 가 Ubuntu 가 아니거나 /etc/os-release 의 VERSION_ID 를 읽지 못해 CUDA 저장소를 고르지 못했다"
+    log_error "${INSTALL_FAIL_MSG}"; return 1
+  fi
+  repo="${NVIDIA_CUDA_REPO_BASE}/${rel}/x86_64"
+  if ns "grep -rqsE '^[^#]*${repo}' /etc/apt/sources.list /etc/apt/sources.list.d"; then
+    log_info "CUDA 저장소(${rel}) 소스가 이미 있다 — 그대로 쓴다"
+    return 0
+  fi
+  log_info "CUDA 저장소 키링 설치: https://${repo}/${NVIDIA_CUDA_KEYRING}"
+  if ! apt_wait; then
+    INSTALL_FAIL_MSG="apt/dpkg 잠금 대기 실패 — CUDA 저장소 키링을 설치하지 못했다"
+    log_error "${INSTALL_FAIL_MSG}"; return 1
+  fi
+  if ! ns "set -e; f=\$(mktemp); trap 'rm -f \"\$f\"' EXIT; curl -fsSL -o \"\$f\" 'https://${repo}/${NVIDIA_CUDA_KEYRING}'; ${HOST_PKG_ENV} dpkg -i \"\$f\""; then
+    INSTALL_FAIL_MSG="CUDA 저장소 키링(https://${repo}/${NVIDIA_CUDA_KEYRING}) 설치 실패 — 노드에서 그 주소에 접근할 수 있는지 확인한다"
+    log_error "${INSTALL_FAIL_MSG}"; return 1
+  fi
+  ns "mkdir -p '${NVIDIA_CUDA_KEYRING_MARKER%/*}' && touch '${NVIDIA_CUDA_KEYRING_MARKER}'" \
+    || log_warn "CUDA 키링 표식(${NVIDIA_CUDA_KEYRING_MARKER}) 쓰기 실패 — ubuntu 로 바꿀 때 키링을 지우지 않고 경고만 한다"
+}
+
+# drop_cuda_apt_state: NVIDIA_APT_REPO=ubuntu 에서 앞선 CUDA 저장소 설치(cuda → ubuntu 전환)가 노드에 남긴 고정을 걷어 낸다. 남기면 ubuntu
+#   설치의 후보가 바뀐다 — 고정 패키지의 우선순위 1000(src:nvidia-graphics-drivers-<계열> 의 그 버전)은 계열만 지정한 정책을 옛 CUDA 고정
+#   버전에 묶고, 키링의 cuda-repository-pin-600 은 CUDA 저장소 빌드를 노드 저장소 빌드보다 앞세운다.
+#   1) 고정 패키지 nvidia-driver-pinning-*(고정 파일 하나만 담고 역의존이 없다)를 purge 한다. 고정 파일이 conffile 이라 remove 로는 파일이
+#      남는다(이미 remove 된 rc 상태도 파일이 남아 있어 대상이다).
+#   2) 이 설치기가 키링을 더한 노드(NVIDIA_CUDA_KEYRING_MARKER)면 키링 패키지를 purge 한다(키링·소스 목록·우선순위 파일이 함께 지워진다).
+#   3) 그래도 CUDA 소스가 남으면(노드에 원래 있던 저장소 — 다른 CUDA 사용자가 쓸 수 있다) 지우지 않고 경고를 로그와 종료 메시지에 남긴다.
+#   반환: 0 끝남(경고 포함), 1 잠금 대기 실패·고정 패키지 purge 실패(사유는 INSTALL_FAIL_MSG).
+drop_cuda_apt_state() {
+  local pins msg
+  pins="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package}\n' 'nvidia-driver-pinning*' 2>/dev/null" \
+          | awk 'substr($1, 2, 1) != "n" { print $2 }' | paste -sd' ' -)" || pins=""
+  if [[ -n "${pins}" ]]; then
+    log_info "NVIDIA_APT_REPO=ubuntu — CUDA 저장소 고정 패키지 제거: ${pins}"
+    if ! apt_wait; then
+      INSTALL_FAIL_MSG="${APT_WAIT_MSG:-apt/dpkg 잠금 대기 실패} — CUDA 저장소 고정 패키지(${pins})를 지우지 못했다"
+      return 1
+    fi
+    if ! ns "${HOST_PKG_ENV} apt-get purge -y ${pins}"; then
+      INSTALL_FAIL_MSG="CUDA 저장소 고정 패키지(${pins}) 제거 실패 — 남기면 그 고정(우선순위 1000)이 ubuntu 저장소 설치의 후보를 정한다"
+      log_error "${INSTALL_FAIL_MSG}"; return 1
+    fi
+  fi
+  if ns "test -f '${NVIDIA_CUDA_KEYRING_MARKER}'"; then
+    log_info "이 설치기가 더한 CUDA 저장소 키링(cuda-keyring) 제거 — 소스 목록·cuda-repository-pin-600 이 함께 지워진다"
+    if apt_wait && ns "${HOST_PKG_ENV} apt-get purge -y cuda-keyring"; then
+      ns "rm -f '${NVIDIA_CUDA_KEYRING_MARKER}'" || true
+    else
+      log_warn "CUDA 저장소 키링 제거 실패 — 다음 실행이 다시 시도한다"
+    fi
+  fi
+  if ns "grep -rqsE '^[^#]*${NVIDIA_CUDA_REPO_BASE}' /etc/apt/sources.list /etc/apt/sources.list.d"; then
+    msg="NVIDIA_APT_REPO=ubuntu 이지만 노드에 CUDA 저장소 소스가 남아 있다(이 설치기가 더하지 않아 지우지 않는다) — 그 저장소의 우선순위(cuda-repository-pin-600)가 계열만 지정한 정책의 후보를 CUDA 빌드로 바꿀 수 있다. 노드 관리자가 소스를 정리하거나 NVIDIA_APT_REPO=cuda 로 둔다"
+    log_warn "${msg}"; write_termination_message "${msg}"
+  fi
+  return 0
+}
+
+# setup_driver_apt_source: NVIDIA_APT_REPO=cuda 면 CUDA 저장소를 준비하고 graphics-drivers PPA 는 더하지 않는다. ubuntu 면 앞선 CUDA 저장소
+#   설치가 남긴 고정을 먼저 걷어 내고(drop_cuda_apt_state), NVIDIA_ADD_PPA=true 일 때 PPA 를 더한다(실패는 넘어간다 — 노드 Ubuntu 저장소로
+#   설치를 시도한다). 더한 PPA 를 지우지는 않는다. 반환: 0 준비됨, 1 CUDA 저장소 준비 실패·CUDA 고정 제거 실패(사유는 INSTALL_FAIL_MSG).
+setup_driver_apt_source() {
+  if [[ "${NVIDIA_APT_REPO:-ubuntu}" == "cuda" ]]; then
+    log_info "NVIDIA_APT_REPO=cuda — CUDA 저장소를 쓴다(graphics-drivers PPA 는 더하지 않는다)"
+    setup_cuda_apt_source
+    return
+  fi
+  drop_cuda_apt_state || return 1
+  if [[ "${NVIDIA_ADD_PPA:-true}" == "false" ]]; then
+    log_info "NVIDIA_ADD_PPA=false — graphics-drivers PPA 를 더하지 않는다(노드에 있는 저장소만 쓴다)"
+    return 0
+  fi
+  log_info "Ensuring NVIDIA PPA"
+  # 더하지 못한 실행은 표식을 남긴다 — PPA 에만 있는 정책 버전을 저장소 부재(EXIT_VERSION_UNAVAILABLE)로 끝내지 않게 한다.
+  ns "add-apt-repository -y ppa:graphics-drivers/ppa >/dev/null 2>&1" \
+    || { NVIDIA_PPA_ADD_FAILED=1; log_warn "graphics-drivers PPA 를 더하지 못했다 — 노드 Ubuntu 저장소로 설치를 시도한다"; }
+}
+
+# nvidia_installed_matches_policy <pkg>: 설치된 <pkg> 의 업스트림 버전이 정책 DRIVER_VERSION 과 같으면 0(정책이 계열 번호만이면 계열을
+#   비교한다). 다르면 두 값을 INSTALL_FAIL_MSG 와 오류 로그에 남기고 1 — 고정 패키지가 노드의 다른 고정·hold 에 밀린 설치를
+#   성공으로 보고하지 않는다.
+nvidia_installed_matches_policy() {
+  local got want="${DRIVER_VERSION:-}" full
+  got="$(nvidia_upstream_ver "$(ns "dpkg-query -W -f='\${Version}' $1 2>/dev/null" || true)")"
+  full="$(nvidia_upstream_ver "${want}")"
+  if [[ -n "${got}" ]] && { [[ -n "${full}" && "${got}" == "${full}" ]] || [[ -z "${full}" && "${got%%.*}" == "${want%%.*}" ]]; }; then
+    return 0
+  fi
+  INSTALL_FAIL_MSG="설치된 $1 버전(${got:-없음})이 정책 ${want} 과 다르다 — 노드의 다른 apt 고정·hold 를 확인한다(apt-cache policy $1)"
+  log_error "${INSTALL_FAIL_MSG}"
+  return 1
+}
+
+# nvidia_module_source_matches_policy <major>: 정책 계열·모듈 계열의 DKMS 패키지(nvidia_pkg_name nvidia-dkms <major> — 모듈 nvidia 의 dkms.conf 를
+#   /usr/src/nvidia-<업스트림 버전>/ 에 둔다)가 정책 버전으로 설치됐고 그 dkms.conf 를 실제로 담았으면 0(정책이 계열 번호만이면 계열을 비교한다).
+#   설치 여부는 db:Status-Abbrev 의 둘째 글자(상태 i)만 본다 — 첫 글자는 선택 상태라 apt-mark hold 된 설치 패키지는 hi 다.
+#   메타패키지 버전만으로는 모자라다 — Ubuntu 가 접은 계열의 전환용 패키지(nvidia-driver-535-open·nvidia-dkms-535 535.309.01-0ubuntu0.22.04.2)는 옛
+#   버전 문자열을 지닌 채 다른 계열(580)에 의존하고 모듈 소스를 담지 않는다. 아니면 그 패키지와 사유를 INSTALL_FAIL_MSG 와 오류 로그에 남기고 1.
+#   고정 설치(install_driver_pkg_on_host)가 DKMS 빌드·modprobe 전에 부른다.
+nvidia_module_source_matches_policy() {
+  local pkg want="${DRIVER_VERSION:-}" st="" ver="" full
+  pkg="$(nvidia_pkg_name nvidia-dkms "$1")"
+  read -r st ver <<< "$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Version}' ${pkg} 2>/dev/null" || true)"
+  ver="$(nvidia_upstream_ver "${ver}")"
+  full="$(nvidia_upstream_ver "${want}")"
+  if [[ "${st:1:1}" != "i" || -z "${ver}" ]]; then
+    INSTALL_FAIL_MSG="정책 계열·모듈 계열의 모듈 소스 패키지 ${pkg} 가 설치되지 않았다 — 설치된 메타패키지가 전환용 패키지로 다른 계열을 가져왔을 수 있다(apt-cache policy ${pkg})"
+  elif [[ -n "${full}" && "${ver}" != "${full}" ]] || [[ -z "${full}" && "${ver%%.*}" != "${want%%.*}" ]]; then
+    INSTALL_FAIL_MSG="모듈 소스 패키지 ${pkg} 버전(${ver})이 정책 ${want} 과 다르다 — 노드의 다른 apt 고정·hold 를 확인한다(apt-cache policy ${pkg})"
+  elif ! ns "dpkg-query -L ${pkg} 2>/dev/null | grep -qxF '/usr/src/nvidia-${ver}/dkms.conf'"; then
+    INSTALL_FAIL_MSG="${pkg} ${ver} 는 모듈 소스(/usr/src/nvidia-${ver}/dkms.conf)를 담지 않은 전환용 패키지다 — 저장소(NVIDIA_APT_REPO=${NVIDIA_APT_REPO:-ubuntu})에 정책 계열·모듈 계열(NVIDIA_MODULE_FLAVOR)의 드라이버가 없다"
+  else
+    return 0
+  fi
+  log_error "${INSTALL_FAIL_MSG}"
+  return 1
+}
+
+# ============================================================================ #
 # 정책 버전 고정과 후보 설치 루프(host apt 경로) — 발행 이미지의 실제 설치 경로. 아래 함수는
 #   설치 블록(install_from_candidates·"모든 후보 실패" 분기·install_and_activate_driver)이 부르지만
 #   단위 시험이 실제 본문을 source 할 수 있어야 하므로 ENTRYPOINT_LIB_ONLY 가드 앞에 둔다.
 #   install_and_activate_driver 는 가드 뒤에 정의되므로 lib-only 로 source 한 시험은 stub 으로 둔다
 #   (apt_wait 는 가드 앞에 있지만 host 를 부르므로 시험은 stub 으로 덮는다).
 
+# nvidia_repo_versions <pkg>: apt-cache madison 의 버전(epoch 포함 원문)을 저장소 줄 순서(높은 버전 먼저)로 한 줄에 하나 낸다.
+#   NVIDIA_APT_REPO 가 고른 저장소의 줄만 낸다 — cuda 는 CUDA 저장소 줄만, ubuntu 는 CUDA 저장소 줄을 뺀다. 같은 업스트림의 CUDA
+#   빌드(580.178.04-1ubuntu1)는 Ubuntu 빌드(580.178.04-0ubuntu0.22.04.1)보다 revision 이 높아 첫 줄로 오므로, 거르지 않으면 ubuntu
+#   모드가 노드에 남은 CUDA 소스의 빌드를 고른다.
+nvidia_repo_versions() {
+  local cuda=0
+  [[ "${NVIDIA_APT_REPO:-ubuntu}" != "cuda" ]] || cuda=1
+  ns "apt-cache madison $1" 2>/dev/null | awk -F'|' -v cuda="${cuda}" -v base="${NVIDIA_CUDA_REPO_BASE}" '
+    { v = $2; gsub(/[ \t]/, "", v); if (v != "" && (index($3, base) > 0) == (cuda == 1)) print v }'
+}
+
 # resolve_pinned_pkg_version <pkg>: 이 시점의 DRIVER_VERSION(정책 값)에 맞는 host apt 패키지 버전을 찾는다
 #   (VERSION_SOURCE=Host 로 호스트 값을 채택한 경우는 SKIP_DRIVER_INSTALL=1 이라 이 경로에 오지 않는다).
-#   x.y(.z) 꼴일 때만 고정 대상이다(major 만 적은 580 같은 값은 계열 설치, 고정 안 함). `apt-cache madison`
+#   x.y·x.y.z·x.y.z.w 꼴일 때만 고정 대상이다(major 만 적은 580 같은 값은 계열 설치, 고정 안 함). `apt-cache madison`
 #   에서 epoch 를 뗀 값이 접두 일치하는 첫 항목을 epoch 포함 원문으로 stdout 에 내고 0, 없으면 후보를 stderr 에
 #   적고 1(대체 없음). 고정 대상이 아니면 빈 출력·0(종전 계열 설치). 호출부가 $(...) 로 값을 받으므로 stdout 에는
 #   값 말고 아무것도 쓰지 않는다.
@@ -236,49 +486,58 @@ nvidia_has_installable_gpu() {
 # PIN_LOOKUP_QUIET 를 켠 호출(설치 전 점검: PPA 추가 전이라 부재가 정상)에서는 아무것도 적지 않고 1 만 돌려준다 —
 #   부재를 어떻게 알릴지는 호출부가 정한다(run_preflight 는 판정 불가 경고 한 줄을 로그와 종료 메시지에 같은 문장으로
 #   남기므로, 여기서도 적으면 같은 사실이 두 번 남는다).
+#   후보는 NVIDIA_APT_REPO 가 고른 저장소의 빌드만 본다(nvidia_repo_versions).
 resolve_pinned_pkg_version() {
   local pkg="$1" want="${DRIVER_VERSION:-}"
-  if [[ ! "${want}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+  if [[ ! "${want}" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
     return 0
   fi
-  local line ver cmp
-  while IFS= read -r line; do
-    ver="$(echo "${line}" | awk -F'|' '{gsub(/[ \t]/,"",$2); print $2}')"
+  local ver cmp
+  while IFS= read -r ver; do
     cmp="${ver#*:}"
     if [[ "${cmp}" == "${want}" || "${cmp}" == "${want}-"* ]]; then
       echo "${ver}"; return 0
     fi
-  done < <(ns "apt-cache madison ${pkg}" 2>/dev/null)
+  done < <(nvidia_repo_versions "${pkg}")
   [[ -z "${PIN_LOOKUP_QUIET:-}" ]] || return 1
-  log_error "정책 버전 ${want} 의 ${pkg} 가 host 저장소에 없다. 후보: $(ns "apt-cache madison ${pkg}" 2>/dev/null | awk -F'|' '{gsub(/[ \t]/,"",$2); print $2}' | tr '\n' ' ')"
+  log_error "정책 버전 ${want} 의 ${pkg} 가 host 저장소(NVIDIA_APT_REPO=${NVIDIA_APT_REPO:-ubuntu})에 없다. 후보: $(nvidia_repo_versions "${pkg}" | tr '\n' ' ')"
   log_error "정책 version 을 저장소에 있는 버전으로 바꾸거나 커널별 사전 컴파일 이미지(kernelImages)를 쓴다"
   return 1
 }
 
-# installed_sibling_pkgs <major>: 설치된 nvidia-driver-<major> 와 같은 소스 패키지에서 나온
+# installed_sibling_pkgs <major>: 설치된 정책 계열 메타패키지(nvidia_pkg_name — nvidia-driver-<major>[-open])와 같은 소스 패키지에서 나온
 #   설치(ii) 패키지를 한 줄에 하나 낸다(메타·dkms·kernel-source 셋 제외). 같은 소스·같은 버전의
 #   바이너리는 저장소에 함께 올라오므로 고정 버전에 함께 묶어야 apt 가 하향·상향을 푼다. 이름에
 #   버전이 든 패키지(nvidia-firmware-580-580.178.04)는 이름이 버전마다 달라 제외한다 — 맞는
 #   패키지는 고정한 nvidia-kernel-common 의존으로 apt 가 가져온다. 메타패키지가 없으면 아무것도 내지 않는다.
 #   목록 조회가 실패하면 stderr 에 경고하고 아무것도 내지 않는다.
 installed_sibling_pkgs() {
-  local major="$1" src list
-  src="$(ns "dpkg-query -W -f='\${source:Package}' nvidia-driver-${major} 2>/dev/null" || true)"
+  local major="$1" meta src list
+  meta="$(nvidia_pkg_name nvidia-driver "${major}")"
+  src="$(ns "dpkg-query -W -f='\${source:Package}' ${meta} 2>/dev/null" || true)"
   [[ -n "${src}" ]] || return 0
   if ! list="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${binary:Package} \${source:Package}\n' 2>/dev/null")"; then
     log_warn "같은 소스(${src}) 설치 패키지 조회 실패 — 메타·dkms·kernel-source 셋만 고정한다(사용자 공간 버전이 다르면 apt 가 거부한다)"
     return 0
   fi
-  awk -v s="${src}" -v m="${major}" '$1 == "ii" && $3 == s {
+  awk -v s="${src}" -v a="${meta}" -v b="$(nvidia_pkg_name nvidia-dkms "${major}")" \
+      -v c="$(nvidia_pkg_name nvidia-kernel-source "${major}")" '$1 == "ii" && $3 == s {
       n = $2; sub(/:.*/, "", n)
       if (n ~ /-[0-9]+\.[0-9]+/) next
-      if (n != "nvidia-driver-" m && n != "nvidia-dkms-" m && n != "nvidia-kernel-source-" m) print $2
+      if (n != a && n != b && n != c) print $2
     }' <<< "${list}"
 }
 
 # 설치를 막는 hold 충돌 종료 코드. operator 의 driverjob.ExitCodeHostPackageConflict 와 같은
 #   값이다(kcloud-operator internal/driverjob/preflightjob.go). 값을 바꾸면 두 곳을 함께 바꾼다.
+#   EXIT_VERSION_UNAVAILABLE 은 정책 버전이 저장소에 없다는 종료 코드다. 목록 갱신이 받기 실패 없이 끝났고(APT_UPDATE_OK=1) PPA 추가도 실패하지
+#   않은 실행에서, 정책 메타패키지(모듈 계열 반영)의 그 버전(계열만 지정한 cuda 정책은 그 계열)이 NVIDIA_APT_REPO 가 고른 저장소에 없을 때만
+#   쓴다 — cuda 는 고정 패키지가 없어도 메타패키지의 CUDA 빌드로 고정 파일을 쓰므로 메타패키지 부재가 기준이다. 같은 조건에서 고정 설치의 모의 설치가
+#   정책 밖 계열의 모듈 소스 패키지를 끌어오는 전환용 패키지를 찾았을 때(정책 계열의 드라이버가 저장소에 없다)도 쓴다. operator 는 이 값이면 install Job 을
+#   다시 시도하지 않는다. 잠금 대기·네트워크·목록 갱신 실패는 이 값을 쓰지 않고, 다른 경로가 우연히 4 로 끝나면 실행부의 EXIT 트랩이 1 로 바꾼다.
+#   설치 전 점검(preflight.sh)은 저장소를 더하기 전이라 쓰지 않는다.
 EXIT_HOLD_CONFLICT=3
+EXIT_VERSION_UNAVAILABLE=4
 
 # unmet_dep_targets <apt 출력 파일>: "unmet dependencies" 절의 의존 대상(Depends·PreDepends·Breaks·
 #   Conflicts 오른쪽)을 한 줄에 하나 낸다. 아키텍처 접미사는 뗀다.
@@ -354,6 +613,17 @@ write_termination_message() {
   printf '%s' "$1" | head -c 2048 | iconv -c -f UTF-8 -t UTF-8 2>/dev/null >"${TERMINATION_LOG:-/dev/termination-log}" || true
 }
 
+# nvidia_dkms_version [major]: 설치된 DKMS 패키지의 업스트림 버전을 낸다 — DKMS 모듈 nvidia 의 버전(dkms.conf 의 PACKAGE_VERSION)과
+#   같다(Ubuntu·CUDA 저장소, 모듈 계열 무관). 정책 계열이 있으면 그 패키지(nvidia_pkg_name nvidia-dkms <major>)를 먼저 본다 — 535·570 의
+#   nvidia-dkms 는 서로 Conflicts 가 아니라 옛 계열 패키지가 함께 남을 수 있다. 그 패키지가 없을 때만 이름 순 첫 설치 nvidia-dkms* 를 쓴다.
+#   설치 여부는 db:Status-Abbrev 의 둘째 글자(상태 i)만 본다(apt-mark hold 된 설치 패키지는 hi). 없으면 빈 출력.
+nvidia_dkms_version() {
+  local v=""
+  [[ -z "${1:-}" ]] || v="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Version}\n' $(nvidia_pkg_name nvidia-dkms "$1") 2>/dev/null | awk 'substr(\$1, 2, 1) == \"i\" { print \$2; exit }'" || true)"
+  [[ -n "${v}" ]] || v="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Version}\n' 'nvidia-dkms*' 2>/dev/null | awk 'substr(\$1, 2, 1) == \"i\" { print \$2; exit }'" || true)"
+  nvidia_upstream_ver "${v}"
+}
+
 # dkms_build_pkgs: DKMS 로 모듈을 빌드할 때 설치 경로가 apt 로 까는 빌드 도구. 헤더·모듈 확인 뒤의 빌드 도구
 #   설치와 설치 전 점검이 이 목록을 쓴다(기반 도구 설치 줄의 build-essential dkms 는 따로 적혀 있다).
 dkms_build_pkgs() { printf '%s' "build-essential dkms gcc make"; }
@@ -380,9 +650,9 @@ simulate_apt_install() {
 }
 
 # simulate_driver_install <출력 파일>: DRIVER_PKG_OPTS·DRIVER_PKG_LIST 설치를 모의하고 출력을 파일에
-#   쓴다. apt 의 종료 상태를 돌려준다. 실제 설치와 같은 인자다.
+#   쓴다. apt 의 종료 상태를 돌려준다. 실제 설치와 같은 인자다. 설치 전 점검은 DRIVER_PKG_SIM_OPTS 로 고정 레코드를 더한다.
 simulate_driver_install() {
-  simulate_apt_install "$1" "${DRIVER_PKG_OPTS:+${DRIVER_PKG_OPTS} }${DRIVER_PKG_LIST}"
+  simulate_apt_install "$1" "${DRIVER_PKG_SIM_OPTS:+${DRIVER_PKG_SIM_OPTS} }${DRIVER_PKG_OPTS:+${DRIVER_PKG_OPTS} }${DRIVER_PKG_LIST}"
 }
 
 # classify_hold_conflict <apt 출력 파일>: 이 apt 거절이 hold 충돌인지 판정한다. 충돌이면
@@ -409,57 +679,202 @@ diagnose_hold_conflict() {
   return "${rc}"
 }
 
+# pinned_install_foreign_dkms <major>: 고정 설치(install_driver_pkg_on_host)가 실제 설치 전에 같은 인자로 모의 설치(simulate_driver_install)하고,
+#   새로 설치될 모듈 소스 패키지(nvidia-dkms*·nvidia-kernel-source* 의 Inst 줄 가운데 지금 버전의 대괄호가 없는 줄) 가운데 업스트림 계열이 <major> 가
+#   아닌 첫 패키지를 "<패키지> <apt 버전>" 으로 내고 0. 없으면 1. Ubuntu 가 접은 계열의 전환용 패키지(535.309.01·570.211.01 의 메타·dkms 는
+#   nvidia-driver-580·nvidia-dkms-580 에 의존)는 실제로 설치하면 다른 계열의 모듈까지 빌드한다. 버전은 괄호 안의 설치될 버전이다.
+#   노드에 이미 있는 패키지의 올림·내림 줄("Inst nvidia-dkms-535 [535.288.01-0ubuntu0.22.04.1] (535.309.01-0ubuntu0.22.04.2 …)" 처럼 지금 버전을
+#   대괄호에 둔다)은 보지 않는다. 메타패키지 없이 남은 옛 계열의 nvidia-dkms-535 는 Provides·Conflicts 가 nvidia-dkms-kernel 이라 정책 계열의
+#   nvidia-dkms-580 과 함께 둘 수 없고, apt 는 그 Provides 가 없는 전환용 빌드로 올려 충돌을 푼다 — 정책 패키지가 다른 계열을 끌어온다는 근거가
+#   아니다. 지울 패키지(Remv 줄)도 보지 않는다. 모의 설치가 실패하면(hold 충돌 등) 판정하지 않고 1 — 실제 설치와 그 뒤의 hold 진단이 맡는다.
+pinned_install_foreign_dkms() {
+  local out name ver up found=""
+  out="$(mktemp)"
+  if simulate_driver_install "${out}"; then
+    while read -r name ver; do
+      up="$(nvidia_upstream_ver "${ver}")"
+      if [[ -n "${up}" && "${up%%.*}" != "$1" ]]; then found="${name} ${ver}"; break; fi
+    done < <(awk '$1 == "Inst" && $3 !~ /^\[/ && $2 ~ /^nvidia-(dkms|kernel-source)/ { v = $0; sub(/^[^(]*\(/, "", v); sub(/ .*/, "", v); print $2, v }' "${out}")
+  fi
+  rm -f "${out}"
+  [[ -n "${found}" ]] && printf '%s\n' "${found}"
+}
+
 # driver_pkg_args <pkg>: <pkg> 를 설치할 apt 인자를 정한다. 설치(install_driver_pkg_on_host)와
 #   설치 전 점검(run_preflight)이 같은 목록을 쓰도록 결정은 여기 하나에만 둔다. pkg 가 정책
-#   계열 메타패키지(nvidia-driver-<major>, major==DRIVER_VERSION 의 major)일 때만 정책 버전으로
-#   고정하고 같은 소스의 설치된 패키지도 같은 버전으로 묶는다. 결과는 전역 DRIVER_PKG_OPTS·
-#   DRIVER_PKG_LIST·DRIVER_PKG_PINNED 에 남긴다. 반환: 0 정함, 2 정책 버전이 저장소에 없음.
+#   계열 메타패키지(nvidia_pkg_name nvidia-driver <DRIVER_VERSION 의 major>, 모듈 계열 반영)일 때만 정책 버전으로
+#   고정하고 같은 소스의 설치된 패키지도 같은 버전으로 묶는다. NVIDIA_APT_REPO=cuda 면 CUDA 저장소의 고정 패키지
+#   (nvidia-driver-pinning-<x.y.z 또는 계열 번호>)를 DRIVER_PKG_CUDA_PIN 에 정하고 메타패키지는 이름만 적는다 — 그 고정이
+#   드라이버 세트 전체의 버전을 정한다. 전체 버전이면 메타패키지의 CUDA 빌드 apt 버전을 DRIVER_PKG_PINNED 에 함께 정한다(kcloud 고정 파일).
+#   결과는 전역 DRIVER_PKG_OPTS·DRIVER_PKG_LIST·DRIVER_PKG_PINNED·DRIVER_PKG_CUDA_PIN 에 남긴다. 반환: 0 정함, 2 정책 버전이 저장소에 없음.
 driver_pkg_args() {
-  local pkg="$1" want="${DRIVER_VERSION:-}" pinned="" major sib
+  local pkg="$1" want="${DRIVER_VERSION:-}" pinned="" major sib vers
   DRIVER_PKG_OPTS=""
   DRIVER_PKG_LIST="${pkg}"
   DRIVER_PKG_PINNED=""
-  if [[ "${pkg}" =~ ^nvidia-driver-([0-9]+)$ && "${BASH_REMATCH[1]}" == "${want%%.*}" ]]; then
+  DRIVER_PKG_CUDA_PIN=""
+  major="${want%%.*}"
+  if [[ "${major}" =~ ^[0-9]+$ && "${pkg}" == "$(nvidia_pkg_name nvidia-driver "${major}")" ]]; then
+    if [[ "${NVIDIA_APT_REPO:-ubuntu}" == "cuda" ]]; then
+      pinned="$(nvidia_upstream_ver "${want}")"
+      DRIVER_PKG_CUDA_PIN="nvidia-driver-pinning-${pinned:-${major}}"
+      DRIVER_PKG_OPTS="--allow-downgrades"
+      # 전체 버전이면 메타패키지의 CUDA 빌드 apt 버전으로 kcloud 고정 파일(1001)도 쓴다. 고정 패키지(1000, 소스 이름의 <버전>-*)는 같은 소스
+      # 이름의 Ubuntu 빌드에도 걸리는데, Ubuntu 가 계열을 접으며 낸 전환용 빌드(nvidia-driver-570 570.211.01-0ubuntu1.22.04.1 은
+      # nvidia-driver-580 에 의존)는 revision 이 CUDA 빌드(570.211.01-0ubuntu1)보다 높아 후보가 된다. 정확한 버전의 고정이 CUDA 빌드를 고른다.
+      DRIVER_PKG_PINNED="$(resolve_pinned_pkg_version "${pkg}")" || return 2
+      # 계열만 지정한 정책도 메타패키지의 그 계열 CUDA 빌드가 없으면(CUDA 에는 nvidia-driver-535-open 이 없다) 고정 패키지를 설치하기 전에 끝낸다 —
+      # 고정 패키지(계열 번호*)는 Ubuntu 전환용 빌드에도 걸려 다른 계열이 깔린다.
+      if [[ -z "${pinned}" ]]; then
+        vers="$(nvidia_repo_versions "${pkg}")"
+        if ! grep -qE "^([0-9]+:)?${major}\." <<< "${vers}"; then
+          log_error "정책 계열 ${major} 의 ${pkg} 가 CUDA 저장소에 없다. 후보: $(tr '\n' ' ' <<< "${vers}")"
+          return 2
+        fi
+      fi
+      # 고정 패키지는 580.105.08·535.288.01 부터 있다. 그 전 버전(580.65.06·535.154.05 등)은 메타패키지가 CUDA 저장소에 있어도 고정 패키지가
+      # 없으므로 kcloud 고정 파일만으로 드라이버 세트를 묶는다(ubuntu 모드와 같은 방식, CUDA 빌드의 apt 버전).
+      if [[ -n "${DRIVER_PKG_PINNED}" && -z "$(nvidia_repo_versions "${DRIVER_PKG_CUDA_PIN}")" ]]; then
+        log_info "CUDA 저장소에 고정 패키지 ${DRIVER_PKG_CUDA_PIN} 이 없다 — kcloud 고정 파일(${DRIVER_PKG_PINNED})만으로 드라이버 세트를 묶는다"
+        DRIVER_PKG_CUDA_PIN=""
+      fi
+      return 0
+    fi
     # local 선언과 대입을 나눠야 피호출자의 종료 상태가 보존된다.
     pinned="$(resolve_pinned_pkg_version "${pkg}")" || return 2
   fi
   [[ -n "${pinned}" ]] || return 0
-  major="${want%%.*}"
   DRIVER_PKG_PINNED="${pinned}"
-  DRIVER_PKG_LIST="nvidia-driver-${major}=${pinned} nvidia-dkms-${major}=${pinned} nvidia-kernel-source-${major}=${pinned}"
+  DRIVER_PKG_LIST="${pkg}=${pinned} $(nvidia_pkg_name nvidia-dkms "${major}")=${pinned} $(nvidia_pkg_name nvidia-kernel-source "${major}")=${pinned}"
   while IFS= read -r sib; do
     [[ -n "${sib}" ]] && DRIVER_PKG_LIST+=" ${sib}=${pinned}"
   done < <(installed_sibling_pkgs "${major}")
   DRIVER_PKG_OPTS="--allow-downgrades"
 }
 
+# 정책 버전 고정 apt preferences 파일. 설치 경로가 고정할 때 바꿔 쓰고 고정하지 않을 때 지운다. 노드의 apt 가 계속 읽으므로
+#   설치 뒤에도 노드의 apt upgrade 가 드라이버 세트를 그 버전 밖으로 옮기지 않는다(operator 가 버전을 소유한다).
+NVIDIA_PIN_FILE=/etc/apt/preferences.d/kcloud-nvidia-driver-pin
+
+# nvidia_pin_prefs <apt 버전> [우선순위]: 고정 레코드를 낸다. 이름에 nvidia 가 든 모든 패키지의 그 버전에 우선순위(기본 1001)를
+#   준다 — 설치 목록 밖 의존(libnvidia-gl-580·nvidia-kernel-common-580 등)도 저장소 최신이 아니라 정책 버전으로 풀린다.
+#   Package 의 glob 은 apt_preferences(5) 형식이다. 그 버전이 없는 패키지(nvidia-container-toolkit 등)와 커널 버전을 쓰는
+#   linux-modules-nvidia-* 는 영향받지 않는다.
+nvidia_pin_prefs() {
+  printf 'Explanation: kcloud-operator NVIDIA driver installer policy pin\nPackage: *nvidia*\nPin: version %s\nPin-Priority: %s\n' \
+    "$1" "${2:-1001}"
+}
+
+# apply_driver_pin <apt 버전|빈 값>: 값이 있으면 NVIDIA_PIN_FILE 을 그 버전으로 바꿔 쓰고, 비면 지운다(옛 정책 버전에 묶이지 않게).
+#   쓰기는 here-string 으로 넘긴다 — 파이프로 넘기면 읽는 쪽이 먼저 끝날 때 쓰는 쪽이 SIGPIPE 로 실패한다.
+apply_driver_pin() {
+  if [[ -n "${1:-}" ]]; then
+    ns "cat > '${NVIDIA_PIN_FILE}'" <<< "$(nvidia_pin_prefs "$1")"
+  else
+    ns "rm -f '${NVIDIA_PIN_FILE}'"
+  fi
+}
+
+# version_absent_msg <pkg>: 정책 버전의 <pkg> 가 NVIDIA_APT_REPO 가 고른 저장소에 없다는 사유 한 줄을 낸다 — 저장소에 있는 <pkg> 의 업스트림 버전
+#   (겹침 없이 높은 버전부터 8개, nvidia_repo_versions 순서)을 담고, 정책 버전이 다른 모듈 계열의 메타패키지에만 있으면 모듈 계열
+#   (NVIDIA_MODULE_FLAVOR)이 원인이라고 적는다(CUDA 저장소에는 nvidia-driver-535-open 이 없고 nvidia-driver-535 만 있다).
+version_absent_msg() {
+  local pkg="$1" want="${DRIVER_VERSION:-}" have other v hit=0
+  have="$(nvidia_repo_versions "${pkg}" | while IFS= read -r v; do nvidia_upstream_ver "${v}"; done \
+          | awk '!seen[$0]++ && n++ < 8 { printf "%s%s", (n > 1 ? ", " : ""), $0 }')" || have=""
+  other="$(NVIDIA_MODULE_FLAVOR=open nvidia_pkg_name nvidia-driver "${want%%.*}")"
+  [[ "${other}" != "${pkg}" ]] || other="$(NVIDIA_MODULE_FLAVOR=proprietary nvidia_pkg_name nvidia-driver "${want%%.*}")"
+  while IFS= read -r v; do
+    v="${v#*:}"
+    if [[ "${v}" == "${want}-"* || ( "${want}" != *.* && "${v}" == "${want}."* ) ]]; then hit=1; break; fi
+  done < <(nvidia_repo_versions "${other}")
+  printf '정책 버전 %s 의 %s 가 저장소(NVIDIA_APT_REPO=%s)에 없다(저장소의 버전: %s) — ' "${want}" "${pkg}" "${NVIDIA_APT_REPO:-ubuntu}" "${have:-없음}"
+  if [[ "${hit}" -eq 1 ]]; then
+    printf '그 버전은 다른 모듈 계열의 %s 에만 있다, 모듈 계열(NVIDIA_MODULE_FLAVOR=%s)이 원인이다' "${other}" "${NVIDIA_MODULE_FLAVOR:-auto}"
+  else
+    printf '정책 version 을 저장소에 있는 버전으로 바꾼다(apt-cache madison %s)' "${pkg}"
+  fi
+}
+
+# repo_absence_confirmed: 저장소에 정책 드라이버가 없다는 판정을 EXIT_VERSION_UNAVAILABLE 로 확정할 수 있으면 0 — 목록 갱신이 받기 실패 없이
+#   끝났고(APT_UPDATE_OK=1) PPA 추가도 실패하지 않았다. 아니면 INSTALL_FAIL_MSG 에 확인이 불완전하다는 말을 붙이고 1(호출부는 2 로 끝낸다).
+repo_absence_confirmed() {
+  [[ "${APT_UPDATE_OK:-0}" == "1" && "${NVIDIA_PPA_ADD_FAILED:-0}" != "1" ]] && return 0
+  INSTALL_FAIL_MSG+=" (목록 갱신의 받기 실패 또는 PPA 추가 실패로 저장소 확인이 불완전하다 — 다시 시도한다)"
+  return 1
+}
+
 # install_driver_pkg_on_host <pkg>: host apt 로 드라이버 패키지를 설치한다. 인자는 driver_pkg_args
-#   가 정한다. 반환: 0 성공, 1 고정 없는 설치 실패, 2 고정 관련 실패(저장소에 정책 버전 부재
-#   또는 hold 가 아닌 고정 설치 실패), 3 hold 된 호스트 패키지가 설치를 막음(EXIT_HOLD_CONFLICT)
-#   — 2·3 은 호출부에서 다른 후보로 대체하지 않는다.
+#   가 정한다. 반환: 0 성공, 1 고정 없는 설치 실패, 2 고정 관련 실패(저장소에 정책 버전 부재, 고정 파일
+#   갱신 실패, CUDA 고정 패키지 설치 실패·설치 버전이 정책과 다름 또는 hold 가 아닌 고정 설치 실패), 3 hold 된 호스트 패키지가 설치를 막음(EXIT_HOLD_CONFLICT),
+#   4 정책 버전이 저장소에 없음(EXIT_VERSION_UNAVAILABLE — 다른 계열을 끌어오는 전환용 패키지뿐인 경우 포함, 받기 실패 없는 목록 갱신 뒤, 그 밖의 부재는 2)
+#   — 2·3·4 는 호출부에서 다른 후보로 대체하지 않는다.
 install_driver_pkg_on_host() {
   local pkg="$1" want="${DRIVER_VERSION:-}"
   # madison 조회도 apt 락을 봐야 한다 — 다른 apt 작업이 색인을 다시 쓰는 중이면 출력이
   # 불완전해, 저장소에 있는 정책 버전을 없다고 판정한다.
-  apt_wait || { log_error "apt/dpkg 잠금 대기 실패 — 고정 설치를 진행하지 않는다"; return 2; }
-  driver_pkg_args "${pkg}" || return 2
-  if [[ -n "${DRIVER_PKG_PINNED}" ]]; then
+  if ! apt_wait; then
+    INSTALL_FAIL_MSG="${APT_WAIT_MSG:-apt/dpkg 잠금 대기 실패}"
+    log_error "apt/dpkg 잠금 대기 실패 — 고정 설치를 진행하지 않는다"
+    return 2
+  fi
+  if ! driver_pkg_args "${pkg}"; then
+    INSTALL_FAIL_MSG="$(version_absent_msg "${pkg}")"
+    if repo_absence_confirmed; then return "${EXIT_VERSION_UNAVAILABLE}"; fi
+    return 2
+  fi
+  if [[ -n "${DRIVER_PKG_CUDA_PIN}" ]]; then
+    log_info "정책 버전 ${want} 고정: CUDA 저장소 고정 패키지 ${DRIVER_PKG_CUDA_PIN}${DRIVER_PKG_PINNED:+ + 고정 파일 ${DRIVER_PKG_PINNED}} (${DRIVER_PKG_LIST})"
+  elif [[ -n "${DRIVER_PKG_PINNED}" ]]; then
     log_info "정책 버전 ${want} 고정: ${DRIVER_PKG_PINNED} (${DRIVER_PKG_LIST})"
   else
     log_info "고정 없음 — 계열 최신 설치 (DRIVER_VERSION=${want:-unset})"
   fi
-  if ns "DEBIAN_FRONTEND=noninteractive apt-get install -y ${DRIVER_PKG_OPTS:+${DRIVER_PKG_OPTS} }${DRIVER_PKG_LIST}"; then
-    return 0
-  fi
-  if diagnose_hold_conflict; then
-    return "${EXIT_HOLD_CONFLICT}"
-  fi
-  if [[ -n "${DRIVER_PKG_PINNED}" ]]; then
-    log_error "정책 버전 고정 상태에서는 다른 후보로 대체하지 않는다 — 정책 version 을 바꾸거나 versionSource=Host 로"
-    log_error "고정 설치 목록: ${DRIVER_PKG_LIST} — 고정 목록은 같은 버전으로 묶이며 하나라도 저장소에 없으면 실패한다"
+  # 고정 목록 셋(과 설치된 형제)만 =버전으로 적으면 새 노드에서 나머지 의존이 저장소 최신으로 풀려 apt 가 거부한다.
+  # 고정 파일이 그 의존까지 같은 버전으로 묶는다. 고정하지 않으면(계열만 지정한 정책·정책 계열이 아닌 후보) 남은 파일을 지운다. 진단(diagnose_hold_conflict)도 이 파일을 본다.
+  # 바꾸기 전 내용은 apt 설치가 실패하면 되돌리려고 둔다 — 새 버전의 고정이 남으면 노드 apt(dist-upgrade 등)가 깔린 세트를 그 버전으로 옮긴다.
+  local old_pin rc foreign
+  old_pin="$(ns "cat '${NVIDIA_PIN_FILE}' 2>/dev/null" || true)"
+  if ! apply_driver_pin "${DRIVER_PKG_PINNED}"; then
+    log_error "apt 고정 파일(${NVIDIA_PIN_FILE}) 갱신 실패 — 설치하지 않는다"
     return 2
   fi
-  return 1
+  # CUDA 저장소는 고정 패키지를 먼저 설치해야 그 고정이 다음 apt 실행의 후보를 정한다(한 번에 설치하면 메타패키지가 최신으로
+  # 풀린다). 고정 패키지끼리는 서로 Conflicts 라 옛 버전의 고정 패키지는 apt 가 바꾼다.
+  # 고정 설치는 고정 파일(과 CUDA 고정 패키지)을 둔 뒤 실제 설치 전에 같은 인자로 모의 설치해, 정책 밖 계열의 모듈 소스 패키지를 끌어오는 전환용
+  # 패키지면 설치하지 않는다(pinned_install_foreign_dkms). 설치 뒤에는 DKMS·modprobe 전에 버전을 대조한다. CUDA 저장소 설치(고정 패키지 또는 고정
+  # 파일)는 메타패키지를 이름만으로 설치하므로 메타패키지 버전을, 두 저장소 모두 모듈 소스 패키지(전환용 패키지 판별)를 본다.
+  if [[ -n "${DRIVER_PKG_CUDA_PIN}" ]] && ! ns "${HOST_PKG_ENV} apt-get install -y --allow-downgrades ${DRIVER_PKG_CUDA_PIN}"; then
+    INSTALL_FAIL_MSG="CUDA 저장소 고정 패키지 ${DRIVER_PKG_CUDA_PIN} 설치 실패 — 정책 버전 ${want} 이 CUDA 저장소에 있는지 확인한다(apt-cache policy ${DRIVER_PKG_CUDA_PIN})"
+    log_error "${INSTALL_FAIL_MSG}"
+    rc=2
+  elif [[ -n "${DRIVER_PKG_PINNED}${DRIVER_PKG_CUDA_PIN}" ]] && foreign="$(pinned_install_foreign_dkms "${want%%.*}")"; then
+    INSTALL_FAIL_MSG="정책 버전 ${want} 의 ${pkg}${DRIVER_PKG_PINNED:+ ${DRIVER_PKG_PINNED}} 는 전환용 패키지다 — 설치하면 다른 계열 패키지(${foreign})도 깔려 그 계열 모듈이 빌드되므로 설치하지 않았다. 저장소(NVIDIA_APT_REPO=${NVIDIA_APT_REPO:-ubuntu})에 정책 계열의 드라이버가 없다(apt-cache show ${pkg} 의 Depends)"
+    rc=2
+    if repo_absence_confirmed; then rc="${EXIT_VERSION_UNAVAILABLE}"; fi
+    log_error "${INSTALL_FAIL_MSG}"
+  elif ns "${HOST_PKG_ENV} apt-get install -y ${DRIVER_PKG_OPTS:+${DRIVER_PKG_OPTS} }${DRIVER_PKG_LIST}"; then
+    if [[ -n "${DRIVER_PKG_PINNED}${DRIVER_PKG_CUDA_PIN}" ]]; then
+      [[ "${NVIDIA_APT_REPO:-ubuntu}" != "cuda" ]] || nvidia_installed_matches_policy "${pkg}" || return 2
+      nvidia_module_source_matches_policy "${want%%.*}" || return 2
+    fi
+    return 0
+  elif diagnose_hold_conflict; then
+    rc="${EXIT_HOLD_CONFLICT}"
+  elif [[ -n "${DRIVER_PKG_PINNED}${DRIVER_PKG_CUDA_PIN}" ]]; then
+    log_error "정책 버전 고정 상태에서는 다른 후보로 대체하지 않는다 — 정책 version 을 바꾸거나 versionSource=Host 로"
+    log_error "고정 설치 목록: ${DRIVER_PKG_LIST} — 고정 목록은 같은 버전으로 묶이며 하나라도 저장소에 없으면 실패한다"
+    rc=2
+  else
+    rc=1
+  fi
+  # apt 설치가 실패했거나(진단은 새 고정 파일로 끝났다) 전환용 패키지라 설치하지 않았다 — 고정 파일을 바꾸기 전 내용으로 되돌린다(없었으면 지운다).
+  if [[ -n "${old_pin}" ]]; then
+    ns "cat > '${NVIDIA_PIN_FILE}'" <<< "${old_pin}" || log_warn "apt 고정 파일(${NVIDIA_PIN_FILE})을 앞선 내용으로 되돌리지 못했다"
+  else
+    apply_driver_pin "" || log_warn "apt 고정 파일(${NVIDIA_PIN_FILE})을 지우지 못했다"
+  fi
+  return "${rc}"
 }
 
 # collect_reboot_guard_state: 재부팅 유예 가드가 읽는 디스크 상태를 TARGET_PKG_OK·
@@ -469,54 +884,62 @@ install_driver_pkg_on_host() {
 #   스크립트가 조용히 끊긴다 — 두 조회 모두 `|| true` 로 종료 상태만 삼킨다(값은 그대로
 #   0·빈 문자열). grep -c 는 무매치에도 0 을 낸다.
 collect_reboot_guard_state() {
-  TARGET_PKG_OK=$(ns "dpkg-query -W -f='\${Status}' nvidia-driver-${EXPECTED_MAJOR} 2>/dev/null" | grep -c 'install ok installed' || true)
+  TARGET_PKG_OK=$(ns "dpkg-query -W -f='\${Status}' $(nvidia_pkg_name nvidia-driver "${EXPECTED_MAJOR}") 2>/dev/null" | grep -c 'install ok installed' || true)
   DISK_MOD_VER=$(ns "modinfo -k ${CURRENT_KERNEL} -F version nvidia 2>/dev/null" | head -1 || true)
   DISK_MOD_MAJOR="${DISK_MOD_VER%%.*}"
 }
 
 # reboot_defer_applicable: 재부팅 유예 가드(cross-major 전이와 같은 계열 patch 교체). PIN_FAILED 를
-#   첫 조건으로 두는 이유 — PIN_FAILED=1 은 정책 버전 고정 실패(후보가 2)와 hold 충돌(후보가 3)에서 선다.
+#   첫 조건으로 두는 이유 — PIN_FAILED=1 은 정책 버전 고정 실패(후보가 2)·hold 충돌(후보가 3)·저장소 버전 부재(후보가 4)에서 선다.
+#   로드된 모듈 계열(ACTIVE_FLAVOR)이 정책 계열과 다르면 버전이 다른 것과 같이 본다(같은 버전의 proprietary → open 교체).
 #   고정 실패 뒤에는 정책이 아닌 버전이 디스크에 있을 수 있고, hold 충돌을 유예하면 정상 종료(재부팅 위임)로
 #   가려지므로 둘 다 유예하지 않고 exit_install_failed 로 보낸다(hold 충돌은 종료 코드 3).
 
-# 정책이 x.y.z 이면 디스크 모듈이 그 patch 와 같고 로드된 모듈이 그 patch 가 아닐 때 참이다(같은 계열 patch
-#   교체 포함). major 만 적은 정책은 로드된 major 가 다를 때 참이다. 부팅 뒤 검증기(operator 의
+# 정책이 전체 버전(x.y·x.y.z)이면 디스크 모듈이 그 버전과 같고 로드된 모듈이 그 버전이 아닐 때 참이다(같은 계열
+#   patch 교체 포함). major 만 적은 정책은 로드된 major 가 다를 때 참이다. 부팅 뒤 검증기(operator 의
 #   internal/validator/validator.go)는 로드된 모듈 버전만 보고 dpkg 메타패키지는 읽지 않는다. 사전 컴파일은
 #   메타패키지를 설치하지 않아 그 값이 옛 apt 이력이므로 조건에 넣지 않는다.
 reboot_defer_applicable() {
+  local want
   [[ "${PIN_FAILED:-0}" != "1" \
         && -n "${EXPECTED_MAJOR}" && "${TARGET_PKG_OK}" -ge 1 \
         && "${DISK_MOD_MAJOR}" == "${EXPECTED_MAJOR}" ]] || return 1
-  if [[ "${DRIVER_VERSION:-}" == *.*.* ]]; then
-    [[ "${DISK_MOD_VER:-}" == "${DRIVER_VERSION}" && "${ACTIVE_NVRM:-}" != "${DRIVER_VERSION}" ]]
+  want="$(nvidia_upstream_ver "${DRIVER_VERSION:-}")"
+  if [[ -n "${want}" ]]; then
+    [[ "${DISK_MOD_VER:-}" == "${want}" ]] || return 1
+    [[ "${ACTIVE_NVRM:-}" != "${want}" ]] || nvidia_flavor_differs "${ACTIVE_FLAVOR:-}" "${DRIVER_VERSION:-}"
     return
   fi
-  [[ "${ACTIVE_MAJOR}" != "${EXPECTED_MAJOR}" ]]
+  [[ "${ACTIVE_MAJOR}" != "${EXPECTED_MAJOR}" ]] || nvidia_flavor_differs "${ACTIVE_FLAVOR:-}" "${DRIVER_VERSION:-}"
 }
 
-# loaded_needs_reboot <로드된 버전> <정책 버전> <설치 생략 0|1>: 설치 뒤 로드된 모듈이 정책과 달라
-#   재부팅으로만 교체되는지. 정책이 x.y.z 면 전체 버전, major 만이면 major 를 비교한다. 설치를
-#   건너뛴 실행(다운그레이드 가드·동일 버전·Host 채택)은 정책 값이 로드 버전과 다를 수 있어 판정하지 않는다.
+# loaded_needs_reboot <로드된 버전> <정책 버전> <설치 생략 0|1> [로드된 계열]: 설치 뒤 로드된 모듈이 정책과 달라
+#   재부팅으로만 교체되는지. 정책이 전체 버전(x.y·x.y.z)이면 전체 버전, major 만이면 major 를 비교한다. 로드된 모듈
+#   계열(nvrm_flavor)이 정책 계열과 다르면 버전이 같아도 참이다. 설치를 건너뛴 실행(다운그레이드 가드·동일 버전·Host
+#   채택)은 정책 값이 로드 버전과 다를 수 있어 판정하지 않는다.
 loaded_needs_reboot() {
-  local loaded="$1" want="$2" skipped="$3"
+  local loaded="$1" want="$2" skipped="$3" full
   [[ "${skipped}" != "1" && "${loaded}" != "unknown" && -n "${loaded}" && -n "${want}" ]] || return 1
-  if [[ "${want}" == *.*.* ]]; then
-    [[ "${loaded}" != "${want}" ]]
+  ! nvidia_flavor_differs "${4:-}" "${want}" || return 0
+  full="$(nvidia_upstream_ver "${want}")"
+  if [[ -n "${full}" ]]; then
+    [[ "${loaded}" != "${full}" ]]
     return
   fi
   [[ "${loaded%%.*}" != "${want%%.*}" ]]
 }
 
 # install_from_candidates: DRIVER_CANDIDATES 를 순서대로 시도한다. 결과는 전역에 남긴다 — INSTALL_SUCCESS=1
-#   설치·활성 성공, PIN_FAILED=1 정책 버전 고정 실패(후보가 2 를 돌려줌) 또는 hold 충돌, HOLD_CONFLICT=1
-#   hold 충돌(후보가 3 을 돌려줌). rc 2 에서 남은 후보로 대체하지 않는 것이 이 루프가 지키는 규칙이다 —
+#   설치·활성 성공, PIN_FAILED=1 정책 버전 고정 실패(후보가 2 를 돌려줌)·hold 충돌·저장소 버전 부재, HOLD_CONFLICT=1
+#   hold 충돌(후보가 3 을 돌려줌), VERSION_UNAVAILABLE=1 저장소 버전 부재(후보가 4 를 돌려줌). rc 2·3·4 에서 남은 후보로 대체하지 않는 것이 이 루프가 지키는 규칙이다 —
 #   대체하면 정책이 아닌 버전이 조용히 깔린다. 전역을 쓰는 채로 함수로 감싼 이유는 단위 시험이 그 규칙을
 #   직접 부를 수 있게 하는 것뿐이다. local 로 바꾸면 호출부와 reboot_defer_applicable 이 결과를 보지 못한다.
 install_from_candidates() {
   INSTALL_SUCCESS=0
-  # 고정 실패·hold 충돌 표식 — reboot_defer_applicable 이 읽는다. set -u 때문에 루프 앞에서 초기화한다.
+  # 고정 실패·hold 충돌·저장소 버전 부재 표식 — reboot_defer_applicable·exit_install_failed 가 읽는다. set -u 때문에 루프 앞에서 초기화한다.
   PIN_FAILED=0
   HOLD_CONFLICT=0
+  VERSION_UNAVAILABLE=0
   for cand in "${DRIVER_CANDIDATES[@]}"; do
     if [[ "${cand}" == "__UBUNTU_DRIVERS_AUTOINSTALL__" ]]; then
       log_info "Trying ubuntu-drivers autoinstall as last resort"
@@ -535,6 +958,13 @@ install_from_candidates() {
         # PIN_FAILED=1 은 아래 "모든 후보 실패" 경로의 재부팅 유예 가드를 건너뛰게 한다.
         log_error "hold 된 호스트 패키지가 설치를 막는다 — 남은 후보로 대체하지 않는다"
         HOLD_CONFLICT=1
+        PIN_FAILED=1
+        break
+      fi
+      if [[ "${cand_rc}" -eq "${EXIT_VERSION_UNAVAILABLE}" ]]; then
+        # 정책 버전이 저장소에 없다 — 다른 후보는 정책이 아닌 버전이므로 대체하지 않는다(종료 코드 4, 유예 없음).
+        log_error "정책 버전이 저장소에 없다 — 남은 후보로 대체하지 않는다"
+        VERSION_UNAVAILABLE=1
         PIN_FAILED=1
         break
       fi
@@ -566,28 +996,34 @@ apply_reboot_defer() {
 }
 
 # exit_install_failed: 모든 후보가 실패했을 때 사유를 종료 메시지에 쓰고 프로세스를 끝낸다. hold 충돌
-#   (HOLD_CONFLICT=1)이면 EXIT_HOLD_CONFLICT 로, 그 밖이면 1 로 끝난다. 재부팅 유예(apply_reboot_defer)가 정상 종료로
-#   끝나지 않은 경우에만 오며, hold 충돌은 PIN_FAILED 가 유예를 막으므로 항상 여기서 끝난다. 단위 시험이 하위 셸에서
+#   (HOLD_CONFLICT=1)이면 EXIT_HOLD_CONFLICT 로, 저장소 버전 부재(VERSION_UNAVAILABLE=1)면 EXIT_VERSION_UNAVAILABLE 로, 그 밖이면 1 로 끝난다.
+#   설치 경로가 사유를 INSTALL_FAIL_MSG 에 남겼으면(CUDA 고정 패키지 설치 실패·설치 버전 불일치·저장소 부재 등) 그 문장을 쓴다. 재부팅 유예
+#   (apply_reboot_defer)가 정상 종료로 끝나지 않은 경우에만 오며, hold 충돌·저장소 부재는 PIN_FAILED 가 유예를 막으므로 항상 여기서 끝난다. 단위 시험이 하위 셸에서
 #   종료 상태와 종료 메시지를 확인할 수 있도록 가드 앞에 둔다. 호출부는 "모든 후보 실패" 분기 한 곳이다.
 exit_install_failed() {
   if [[ "${HOLD_CONFLICT:-0}" == "1" ]]; then
     write_termination_message "${HOLD_CONFLICT_MSG:-hold 된 호스트 패키지가 드라이버 설치를 막는다}"
     exit "${EXIT_HOLD_CONFLICT}"
   fi
-  write_termination_message "드라이버 설치 실패 — install Job 로그의 apt·DKMS 출력을 확인한다"
+  if [[ "${VERSION_UNAVAILABLE:-0}" == "1" ]]; then
+    write_termination_message "${INSTALL_FAIL_MSG:-정책 버전이 저장소에 없다 — 정책 version 을 저장소에 있는 버전으로 바꾼다}"
+    exit "${EXIT_VERSION_UNAVAILABLE}"
+  fi
+  write_termination_message "${INSTALL_FAIL_MSG:-드라이버 설치 실패 — install Job 로그의 apt·DKMS 출력을 확인한다}"
   log_error "All driver candidates failed; see the apt and DKMS output above."
   exit 1
 }
 
 # detect_existing_driver_version: 호스트의 NVIDIA 드라이버 버전을 전역 EXISTING_VER 에, 출처를
-#   EXISTING_VER_SOURCE(loaded|package)에 둔다. 로드된 모듈이 먼저, 없으면 설치된 nvidia-driver-*
-#   패키지의 upstream 버전. 없으면 둘 다 빈 값. /proc/driver/nvidia/version 은 있으나 버전을 읽지 못하면
+#   EXISTING_VER_SOURCE(loaded|package)에, 로드된 모듈 계열(open|proprietary, 미로드면 빈 값)을 EXISTING_FLAVOR 에 둔다.
+#   로드된 모듈이 먼저, 없으면 설치된 nvidia-driver-* 패키지의 upstream 버전. 없으면 둘 다 빈 값. /proc/driver/nvidia/version 은 있으나 버전을 읽지 못하면
 #   EXISTING_VER_UNPARSED=1(그 밖은 0)로 알린다 — 설치 경로가 그 경우의 경고를 남긴다. stdout 에 쓰지 않는다
 #   (호출부가 값을 캡처하지 않는다).
 detect_existing_driver_version() {
-  EXISTING_VER=""; EXISTING_VER_SOURCE=""; EXISTING_VER_UNPARSED=0
+  EXISTING_VER=""; EXISTING_VER_SOURCE=""; EXISTING_VER_UNPARSED=0; EXISTING_FLAVOR=""
   if ns "test -f /proc/driver/nvidia/version" 2>/dev/null; then
     EXISTING_VER="$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | parse_nvrm_version || true)"
+    EXISTING_FLAVOR="$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | nvrm_flavor || true)"
     [[ -z "${EXISTING_VER}" ]] || EXISTING_VER_SOURCE="loaded"
     [[ -n "${EXISTING_VER}" ]] || EXISTING_VER_UNPARSED=1
   fi
@@ -596,8 +1032,10 @@ detect_existing_driver_version() {
     local pkg
     pkg="$(ns "dpkg-query -W -f='\${Status} \${Version}\n' 'nvidia-driver-*' 2>/dev/null | grep '^install' | awk '{print \$4}' | head -1" || true)"
     if [[ -n "${pkg}" ]]; then
-      # dpkg 버전에서 upstream 버전만 추출 (580.126.09-0ubuntu... → 580.126.09)
-      EXISTING_VER="$(echo "${pkg}" | grep -oP '^[0-9]+\.[0-9]+\.[0-9]+' || echo "${pkg}")"
+      # dpkg 버전에서 upstream 버전만 추출(580.126.09-0ubuntu… → 580.126.09, 1:580.142-0ubuntu1 → 580.142). epoch 가 남으면
+      # 다운그레이드 가드가 1:… 을 정책보다 높다고 읽어 업그레이드를 막는다. 버전 꼴이 아니면 원문을 둔다.
+      EXISTING_VER="$(nvidia_upstream_ver "${pkg}")"
+      [[ -n "${EXISTING_VER}" ]] || EXISTING_VER="${pkg}"
       EXISTING_VER_SOURCE="package"
     fi
   fi
@@ -614,7 +1052,13 @@ host_driver_adopted() { [[ "${VERSION_SOURCE:-Policy}" == "Host" && -n "${EXISTI
 #   하지 않는다. 반환: 0 통과 또는 점검 대상 아님, EXIT_HOLD_CONFLICT hold 충돌, 1 판정 불가(operator 는 설치를
 #   막지 않는다). 사유는 종료 메시지에 남긴다. preflight.sh 가 부른다.
 run_preflight() {
-  local major sim msg kpkgs
+  local major sim pin msg kpkgs
+  msg="$(nvidia_env_error)"
+  if [[ -n "${msg}" ]]; then
+    msg="설치 전 점검 판정 불가: ${msg}"
+    log_warn "${msg}"; write_termination_message "${msg}"
+    return 1
+  fi
   if [[ "${SKIP_ON_PASSTHROUGH:-true}" != "false" ]] && ! nvidia_has_installable_gpu; then
     log_info "설치 전 점검: GPU 가 모두 vfio-pci 에 묶여 설치 대상이 없다 — 통과"
     return 0
@@ -635,6 +1079,13 @@ run_preflight() {
     log_info "설치 전 점검: DRIVER_VERSION(${DRIVER_VERSION:-unset})이 계열 번호로 시작하지 않아 점검하지 않는다 — 통과"
     return 0
   fi
+  # CUDA 저장소는 설치 단계가 저장소와 고정 패키지를 더한 뒤에야 후보가 정해진다. 점검은 호스트에 저장소·패키지를 더하지 않으므로
+  # 모의 설치로 판정하지 못한다 — 설치 단계의 hold 진단(diagnose_hold_conflict)이 대신한다.
+  if [[ "${NVIDIA_APT_REPO:-ubuntu}" == "cuda" ]]; then
+    msg="설치 전 점검 판정 불가: NVIDIA_APT_REPO=cuda 는 CUDA 저장소와 고정 패키지(nvidia-driver-pinning-<버전>)를 설치 단계가 더한 뒤 후보가 정해진다 — 설치 단계가 hold 충돌을 진단한다"
+    log_warn "${msg}"; write_termination_message "${msg}"
+    return 1
+  fi
   msg=""
   if ! apt_wait; then
     msg="설치 전 점검 판정 불가: apt/dpkg 잠금 대기 실패 — 설치 단계가 다시 시도한다"
@@ -648,12 +1099,21 @@ run_preflight() {
   # 점검은 PPA 추가 전이라 정책 버전이 저장소에 없는 것이 정상일 수 있다. 조회 함수는 아무것도 적지 않게(PIN_LOOKUP_QUIET) 하고
   # 아래 판정 불가 경고 한 줄이 로그와 종료 메시지를 겸한다. 설치 경로로 새지 않도록 local 로 둔다.
   local PIN_LOOKUP_QUIET=1
-  if ! driver_pkg_args "nvidia-driver-${major}"; then
+  if ! driver_pkg_args "$(nvidia_pkg_name nvidia-driver "${major}")"; then
     msg="설치 전 점검 판정 불가: 정책 버전 ${DRIVER_VERSION} 을 저장소에서 찾지 못했다(PPA 추가 전 판정) — 설치 단계가 다시 확인한다"
     log_warn "${msg}"; write_termination_message "${msg}"
     return 1
   fi
-  sim="$(mktemp)"
+  sim="$(mktemp)"; pin="$(mktemp)"
+  # 고정하면 설치 경로가 쓸 고정 파일과 같은 레코드를 컨테이너 임시 파일에 두고 모의 설치가 호스트에서 /proc/$$/root 로 읽게
+  # 한다 — 점검은 호스트에 파일을 쓰지 않는다. apt 는 일반 파일이 아닌 /dev/stdin 은 읽지 않는다. 우선순위 1002 는 노드에 남은
+  # 옛 고정 파일(1001, 다른 버전)을 앞서려는 값이다 — 같으면 apt 가 높은 버전을 고른다. 설치 경로는 그 파일을 바꿔 쓰므로 후보가 같다.
+  # 한계: 이 옵션은 노드의 주 파일(/etc/apt/preferences)을 대신하므로 그 파일의 고정은 모의에서 빠진다(preferences.d 는 그대로 읽는다).
+  local DRIVER_PKG_SIM_OPTS=""
+  if [[ -n "${DRIVER_PKG_PINNED}" ]]; then
+    nvidia_pin_prefs "${DRIVER_PKG_PINNED}" 1002 > "${pin}"
+    DRIVER_PKG_SIM_OPTS="-o Dir::Etc::Preferences=/proc/$$/root${pin}"
+  fi
   if simulate_driver_install "${sim}"; then
     # 드라이버 세트가 통과해도 DKMS 빌드에 필요한 헤더·빌드 도구가 hold 에 막히면 설치 단계의 빌드가 실패한다.
     # 설치 경로의 빌드 도구 설치(apt_install --no-upgrade)와 같은 인자다 — 이미 설치된 도구는 올리지 않으므로
@@ -661,28 +1121,28 @@ run_preflight() {
     kpkgs="$(missing_kernel_pkgs "${CURRENT_KERNEL}")"
     if simulate_apt_install "${sim}" "--no-upgrade --no-install-recommends${kpkgs:+ ${kpkgs}} $(dkms_build_pkgs)"; then
       log_info "설치 전 점검 통과: ${DRIVER_PKG_LIST} + $(dkms_build_pkgs)"
-      rm -f "${sim}"
+      rm -f "${sim}" "${pin}"
       return 0
     fi
     if classify_hold_conflict "${sim}"; then
       write_termination_message "${HOLD_CONFLICT_MSG}"
-      rm -f "${sim}"
+      rm -f "${sim}" "${pin}"
       return "${EXIT_HOLD_CONFLICT}"
     fi
     # hold 와 무관한 실패(예: 이 커널의 헤더 패키지가 저장소에 없음)는 설치 경로도 경고만 하고 넘어가므로 통과다.
     # 한계: 헤더 패키지가 저장소에 없으면 apt 가 거기서 먼저 멈춰 같은 명령의 빌드 도구 hold 충돌은 가려지고 통과한다.
     log_warn "설치 전 점검: 헤더·빌드 도구 모의 설치가 hold 와 무관하게 실패 — $(grep -m1 '^E: ' "${sim}" || echo 'E: 사유 미상') — 설치 단계에서 다시 시도한다"
-    rm -f "${sim}"
+    rm -f "${sim}" "${pin}"
     return 0
   fi
   if classify_hold_conflict "${sim}"; then
     write_termination_message "${HOLD_CONFLICT_MSG}"
-    rm -f "${sim}"
+    rm -f "${sim}" "${pin}"
     return "${EXIT_HOLD_CONFLICT}"
   fi
   msg="설치 전 점검 판정 불가: apt 모의 설치 실패(hold 와 무관) — $(grep -m1 '^E: ' "${sim}" || echo 'E: 사유 미상') — 설치 단계가 다시 시도한다"
   log_warn "${msg}"; write_termination_message "${msg}"
-  rm -f "${sim}"
+  rm -f "${sim}" "${pin}"
   return 1
 }
 
@@ -690,6 +1150,11 @@ run_preflight() {
 if [[ "${ENTRYPOINT_LIB_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
+
+# 종료 코드 4(EXIT_VERSION_UNAVAILABLE)는 exit_install_failed 의 저장소 버전 부재만 낸다. ns 는 호스트 명령의 종료 상태를 그대로 돌려주므로
+# set -e 로 끝난 호스트 명령(wget 은 네트워크 실패에 4)이나 자식 상태를 그대로 넘긴 경로가 우연히 4 로 끝날 수 있다 — operator 가 다시 시도하지
+# 않게 되므로 그 경우는 1 로 바꾼다.
+trap 'if [[ $? -eq "${EXIT_VERSION_UNAVAILABLE}" && "${VERSION_UNAVAILABLE:-0}" != "1" ]]; then exit 1; fi' EXIT
 
 # 마커 디렉토리 (passthrough 가드가 하위 MAIN FLOW 보다 먼저 참조하므로 상단에서 정의)
 MARKER_DIR="${MARKER_DIR:-/var/lib/kcloud-operator}"
@@ -753,8 +1218,9 @@ choose_driver_candidates() {
     log_info "DRIVER_VERSION specified (from policy): ${driver_version}"
     local major_ver="${driver_version%%.*}"
     if [[ "${major_ver}" =~ ^[0-9]+$ ]]; then
-      # 숫자로 시작하면 버전 번호 → 패키지명 변환 (nvidia-driver-590)
-      local pkg_name="nvidia-driver-${major_ver}"
+      # 숫자로 시작하면 버전 번호 → 패키지명 변환 (nvidia-driver-590, 모듈 계열이 open 이면 nvidia-driver-590-open)
+      local pkg_name
+      pkg_name="$(nvidia_pkg_name nvidia-driver "${major_ver}")"
       log_info "Resolved DRIVER_VERSION ${driver_version} → package: ${pkg_name}"
       candidates+=("${pkg_name}")
     else
@@ -887,7 +1353,7 @@ print_dkms_logs_if_any() {
 install_and_activate_driver() {
   local pkg="$1"
   local expected_major="${2:-}"
-  local prebuilt_used=0
+  local prebuilt_used=0 dkms_ver
 
   # 사전 컴파일: 실행 커널용 동봉 .deb 가 있으면 apt 드라이버 설치 전에 host 로 설치(모듈=prebuilt).
   # 동봉본이 있는데 설치 실패면 fail-closed 로 실패 반환 — DKMS 로 조용히 되돌아가지 않는다.
@@ -915,7 +1381,9 @@ install_and_activate_driver() {
   if [[ "${pkg}" == "__UBUNTU_DRIVERS_AUTOINSTALL__" ]]; then
     log_info "Trying ubuntu-drivers autoinstall as fallback"
     apt_wait || { log_error "apt/dpkg 잠금 대기 실패(autoinstall)"; return 1; }
-    ns "DEBIAN_FRONTEND=noninteractive ubuntu-drivers autoinstall || true"
+    # 정책 버전이 없는 설치다 — 남은 고정 파일이 옛 버전으로 묶지 않게 지운다.
+    apply_driver_pin "" || log_warn "남은 apt 고정 파일(${NVIDIA_PIN_FILE}) 삭제 실패"
+    ns "${HOST_PKG_ENV} ubuntu-drivers autoinstall || true"
   else
     if [[ "${prebuilt_used}" -eq 1 ]]; then
       log_info "사전 컴파일 사용 — 메타패키지 설치를 건너뛴다(DKMS 유입 방지)"
@@ -925,9 +1393,9 @@ install_and_activate_driver() {
       # 드라이버 패키지는 --no-install-recommends 없이 설치 (커널 모듈 패키지 포함 필요)
       local pkg_rc=0
       install_driver_pkg_on_host "${pkg}" || pkg_rc=$?
-      if [[ "${pkg_rc}" -eq "${EXIT_HOLD_CONFLICT}" ]]; then
-        # hold 충돌 — 사유는 install_driver_pkg_on_host 가 HOLD_CONFLICT_MSG 에 남겼다.
-        return "${EXIT_HOLD_CONFLICT}"
+      if [[ "${pkg_rc}" -eq "${EXIT_HOLD_CONFLICT}" || "${pkg_rc}" -eq "${EXIT_VERSION_UNAVAILABLE}" ]]; then
+        # hold 충돌·저장소 버전 부재 — 사유는 install_driver_pkg_on_host 가 HOLD_CONFLICT_MSG·INSTALL_FAIL_MSG 에 남겼다.
+        return "${pkg_rc}"
       fi
       if [[ "${pkg_rc}" -eq 2 ]]; then
         # 정책 버전 고정 관련 실패 — 사유는 install_driver_pkg_on_host 가 이미 남겼다.
@@ -940,10 +1408,12 @@ install_and_activate_driver() {
     fi
   fi
 
-  # 설치된 드라이버 패키지를 manual로 마킹 (autoremove 방지)
+  # 설치된 드라이버 패키지를 manual로 마킹 (autoremove 방지). 이름은 고정 목록과 같은 규칙(모듈 계열 반영)이다.
   if [[ -n "${expected_major}" ]]; then
-    log_info "Marking nvidia-driver-${expected_major} packages as manually installed..."
-    ns "apt-mark manual nvidia-driver-${expected_major} nvidia-dkms-${expected_major} nvidia-kernel-source-${expected_major} 2>/dev/null || true"
+    local manual_pkgs
+    manual_pkgs="$(nvidia_pkg_name nvidia-driver "${expected_major}") $(nvidia_pkg_name nvidia-dkms "${expected_major}") $(nvidia_pkg_name nvidia-kernel-source "${expected_major}")"
+    log_info "Marking ${manual_pkgs} as manually installed..."
+    ns "apt-mark manual ${manual_pkgs} 2>/dev/null || true"
   fi
 
   # stale 모듈이 남아있으면 제거 후 새 모듈 로드
@@ -952,14 +1422,20 @@ install_and_activate_driver() {
 
   # dpkg configure 완료 대기 (nvidia-dkms 패키지가 iU 상태일 수 있음)
   log_info "Ensuring all packages are fully configured (dpkg --configure -a)..."
-  ns "dpkg --configure -a 2>/dev/null || true"
+  ns "${HOST_PKG_ENV} dpkg --configure -a 2>/dev/null || true"
 
   # DKMS / depmod / modprobe — prebuilt 를 썼으면 DKMS 빌드 단계는 생략한다.
   if [[ ${prebuilt_used} -eq 1 ]]; then
     log_info "prebuilt module for ${CURRENT_KERNEL} installed (dkms skipped)"
   else
-    log_info "Running 'dkms autoinstall -k ${CURRENT_KERNEL}'..."
-    ns "dkms autoinstall -k ${CURRENT_KERNEL} || true"
+    # 이 설치기의 모듈(nvidia)만 빌드한다 — dkms autoinstall 은 노드의 모든 DKMS 모듈(다른 벤더 포함)을 빌드한다.
+    dkms_ver="$(nvidia_dkms_version "${expected_major}")"
+    if [[ -n "${dkms_ver}" ]]; then
+      log_info "Running 'dkms install -m nvidia -v ${dkms_ver} -k ${CURRENT_KERNEL}'..."
+      ns "dkms install -m nvidia -v ${dkms_ver} -k ${CURRENT_KERNEL} || true"
+    else
+      log_warn "설치된 nvidia-dkms 패키지를 찾지 못해 DKMS 빌드를 건너뛴다 — 아래 모듈 로드·상태 확인이 판정한다"
+    fi
   fi
 
   log_info "Running 'depmod -a ${CURRENT_KERNEL}'..."
@@ -1038,6 +1514,14 @@ ensure_device_nodes() {
 
 log_info "Starting NVIDIA driver installation"
 
+# 설치 방식 env 가 받는 값이 아니면 호스트를 건드리기 전에 끝낸다.
+ENV_ERR="$(nvidia_env_error)"
+if [[ -n "${ENV_ERR}" ]]; then
+  log_error "${ENV_ERR}"
+  write_termination_message "${ENV_ERR}"
+  exit 1
+fi
+
 CURRENT_KERNEL=$(ns "uname -r")
 log_info "CURRENT_KERNEL=${CURRENT_KERNEL}"
 
@@ -1061,20 +1545,26 @@ if [[ "${SKIP_ON_PASSTHROUGH:-true}" != "false" ]] && ! nvidia_has_installable_g
 fi
 
 # --- PRE-INSTALL CLEANUP ---
-log_info "Pre-install cleanup: dpkg state, locks, crash reports"
-ns "bash -lc '
-  dpkg --configure -a 2>/dev/null || true
-  rm -f /var/lib/dpkg/lock* /var/cache/apt/archives/lock 2>/dev/null || true
-  rm -f /var/crash/nvidia-kernel-source-*.crash /var/crash/*nvidia*.crash 2>/dev/null || true
-'"
+# dpkg/apt 잠금 파일은 지우지 않는다. 잠금이 풀리기를(시간 제한) 기다린 뒤 끝나지 않은 패키지 설정만 마무리한다. 기다림이
+# 시간을 넘으면 잠금을 잡은 프로세스를 사유로 남기고 설치하지 않는다.
+log_info "Pre-install cleanup: dpkg state, crash reports"
+if ! apt_wait; then
+  write_termination_message "${APT_WAIT_MSG:-apt/dpkg 잠금 대기 실패}"
+  exit 1
+fi
+ns "${HOST_PKG_ENV} dpkg --configure -a 2>/dev/null || true"
+ns "rm -f /var/crash/nvidia-kernel-source-*.crash /var/crash/*nvidia*.crash 2>/dev/null || true"
 
 # --- BASE TOOLS ---
 log_info "Apt update + base tools"
 apt_update
 apt_install --no-upgrade ubuntu-drivers-common jq curl gnupg ca-certificates software-properties-common build-essential dkms || true
 
-log_info "Ensuring NVIDIA PPA"
-ns "add-apt-repository -y ppa:graphics-drivers/ppa >/dev/null 2>&1 || true"
+# 드라이버 패키지 저장소(NVIDIA_APT_REPO). CUDA 저장소를 준비하지 못하면 설치하지 않고 사유를 남긴다.
+if ! setup_driver_apt_source; then
+  write_termination_message "${INSTALL_FAIL_MSG:-드라이버 패키지 저장소 준비 실패}"
+  exit 1
+fi
 apt_update
 
 # --- KERNEL HEADERS & MODULES ---
@@ -1142,8 +1632,12 @@ if [[ "${VERSION_SOURCE:-Policy}" == "Host" ]]; then
 fi
 
 # If requested version matches existing, skip driver install
+# 로드된 모듈 계열이 정책 계열(NVIDIA_MODULE_FLAVOR)과 다르면 같은 버전이어도 건너뛰지 않는다 — 그 계열의 패키지로 바꿔 설치한다
+# (VERSION_SOURCE=Host 로 채택한 실행은 호스트 계열도 그대로 둔다).
 if [[ -n "${DRIVER_VERSION:-}" && -n "${EXISTING_VER}" && "${DRIVER_VERSION}" == "${EXISTING_VER}" ]]; then
-  if driver_healthy; then
+  if [[ "${SKIP_DRIVER_INSTALL:-0}" != "1" ]] && nvidia_flavor_differs "${EXISTING_FLAVOR}" "${DRIVER_VERSION}"; then
+    log_info "Requested driver version ${DRIVER_VERSION} is loaded as the ${EXISTING_FLAVOR} kernel module; policy flavor is $(nvidia_flavor "${DRIVER_VERSION%%.*}") — reinstalling"
+  elif driver_healthy; then
     log_info "Requested driver version ${DRIVER_VERSION} already installed and healthy, skipping driver install"
     # Jump to toolkit section
     SKIP_DRIVER_INSTALL=1
@@ -1158,8 +1652,11 @@ EXISTING_MAJOR="${EXISTING_VER%%.*}"
 # --- DOWNGRADE GUARD (b) ---
 # 기존 설치 버전이 desired 보다 최신이면(major 동일/상이 무관) 다운그레이드를 방지하고 기존을 유지한다.
 # ALLOW_DOWNGRADE=true 일 때만 하위 버전 설치(purge→install)를 허용.
+# 계열만 지정한 정책(580)은 같은 계열의 설치 버전(580.126.09)을 늘 "더 높다"로 읽으므로, 그 계열의 모듈 계열을 바꿀 때는 가드를 적용하지 않는다.
 if [[ -n "${EXISTING_VER}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && -n "${DRIVER_VERSION:-}" ]]; then
-  if ver_gt "${EXISTING_VER}" "${DRIVER_VERSION}" && [[ "${ALLOW_DOWNGRADE:-false}" != "true" ]]; then
+  if [[ "${DRIVER_VERSION}" =~ ^[0-9]+$ && "${EXISTING_MAJOR}" == "${DESIRED_MAJOR}" ]] && nvidia_flavor_differs "${EXISTING_FLAVOR}" "${DRIVER_VERSION}"; then
+    log_info "Existing ${EXISTING_VER} (${EXISTING_FLAVOR}) → policy ${DRIVER_VERSION} $(nvidia_flavor "${DESIRED_MAJOR}") kernel module — same branch, not a downgrade"
+  elif ver_gt "${EXISTING_VER}" "${DRIVER_VERSION}" && [[ "${ALLOW_DOWNGRADE:-false}" != "true" ]]; then
     log_warn "Existing driver ${EXISTING_VER} > desired ${DRIVER_VERSION}; downgrade disabled (ALLOW_DOWNGRADE=false) → keep existing, skip install"
     SKIP_DRIVER_INSTALL=1
   fi
@@ -1184,8 +1681,8 @@ if [[ -n "${EXISTING_VER}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && "${EXISTING_
   # 기존 버전의 모든 nvidia 패키지 제거 (libnvidia-* 포함)
   log_info "Purging all nvidia packages with major version ${OLD_MAJOR}"
   ns "bash -lc '
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y \$(dpkg-query -W -f=\"\\\${Package}\\n\" 2>/dev/null | grep -i nvidia | grep \"${OLD_MAJOR}\") 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y \$(dpkg-query -W -f=\"\\\${Package}\\n\" 2>/dev/null | grep -i \"linux-modules-nvidia.*${OLD_MAJOR}\") 2>/dev/null || true
+    ${HOST_PKG_ENV} apt-get purge -y \$(dpkg-query -W -f=\"\\\${Package}\\n\" 2>/dev/null | grep -i nvidia | grep \"${OLD_MAJOR}\") 2>/dev/null || true
+    ${HOST_PKG_ENV} apt-get purge -y \$(dpkg-query -W -f=\"\\\${Package}\\n\" 2>/dev/null | grep -i \"linux-modules-nvidia.*${OLD_MAJOR}\") 2>/dev/null || true
     dkms remove nvidia/${OLD_MAJOR} --all 2>/dev/null || true
     depmod -a 2>/dev/null || true
     rm -f /var/lib/kcloud-operator/nvidia.ok 2>/dev/null || true
@@ -1224,6 +1721,7 @@ if [[ "${SKIP_DRIVER_INSTALL:-0}" != "1" ]]; then
     collect_reboot_guard_state
     ACTIVE_NVRM=$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | parse_nvrm_version || echo "")
     ACTIVE_MAJOR="${ACTIVE_NVRM%%.*}"
+    ACTIVE_FLAVOR=$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | nvrm_flavor || true)
     if apply_reboot_defer; then
       if [ "${RUN_MODE}" = "job" ]; then
         log_info "RUN_MODE=job — reboot-deferred(모듈 교체), install Job 정상 종료(exit 0)"
@@ -1263,7 +1761,7 @@ CTK_VER="${NVIDIA_CONTAINER_TOOLKIT_VERSION:-}"
 if [[ -n "${CTK_VER}" ]]; then
   log_info "Installing pinned CTK version: ${CTK_VER}"
   apt_wait
-  ns "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades \
+  ns "${HOST_PKG_ENV} apt-get install -y --no-install-recommends --allow-downgrades \
       nvidia-container-toolkit=${CTK_VER} nvidia-container-toolkit-base=${CTK_VER}"
 else
   log_info "Installing latest CTK"
@@ -1388,19 +1886,20 @@ fi
 ns "nvidia-smi -a > ${MARKER_DIR}/nvidia.smi 2>/dev/null || true"
 ns "modinfo nvidia > ${MARKER_DIR}/nvidia.modinfo 2>/dev/null || true"
 INSTALLED_VER=$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | parse_nvrm_version || echo "unknown")
+INSTALLED_FLAVOR=$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | nvrm_flavor || true)
 ns "echo ${INSTALLED_VER} > ${MARKER_DIR}/nvidia.ok"
 
 log_info "NVIDIA driver installation completed successfully (runtime 설정은 toolkit DS 소유)."
 
 # --- 재부팅 마커 (job/daemonset 공통) ---------------------------------------
-# 설치는 성공했으나 구 모듈이 물려 있으면(로드 버전 != 설치 타겟) 새 모듈은 재부팅 뒤에만 로드된다.
-# detector 가 읽는 needs-reboot 마커를 남긴다. 같은 계열 patch 교체도 대상이다.
-if loaded_needs_reboot "${INSTALLED_VER}" "${DRIVER_VERSION:-}" "${SKIP_DRIVER_INSTALL:-0}"; then
+# 설치는 성공했으나 구 모듈이 물려 있으면(로드 버전·모듈 계열 != 설치 타겟) 새 모듈은 재부팅 뒤에만 로드된다.
+# detector 가 읽는 needs-reboot 마커를 남긴다. 같은 계열 patch 교체와 같은 버전의 모듈 계열 교체도 대상이다.
+if loaded_needs_reboot "${INSTALLED_VER}" "${DRIVER_VERSION:-}" "${SKIP_DRIVER_INSTALL:-0}" "${INSTALLED_FLAVOR}"; then
   case "${REBOOT_STRATEGY:-IfNeeded}" in
     Never)
-      log_warn "모듈 교체 대기(loaded ${INSTALLED_VER} != target ${DRIVER_VERSION}) — rebootStrategy=Never, 마커 생략" ;;
+      log_warn "모듈 교체 대기(loaded ${INSTALLED_VER} ${INSTALLED_FLAVOR} != target ${DRIVER_VERSION} $(nvidia_flavor "${DRIVER_VERSION%%.*}")) — rebootStrategy=Never, 마커 생략" ;;
     *)
-      log_warn "모듈 교체 대기(loaded ${INSTALLED_VER} != target ${DRIVER_VERSION}) — needs-reboot 마커 생성(재부팅 후 신 모듈 로드)"
+      log_warn "모듈 교체 대기(loaded ${INSTALLED_VER} ${INSTALLED_FLAVOR} != target ${DRIVER_VERSION} $(nvidia_flavor "${DRIVER_VERSION%%.*}")) — needs-reboot 마커 생성(재부팅 후 신 모듈 로드)"
       ns "mkdir -p ${MARKER_DIR}; touch ${MARKER_DIR}/needs-reboot" || true ;;
   esac
 else

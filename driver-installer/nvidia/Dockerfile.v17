@@ -4,7 +4,7 @@
 #       containerized(컨테이너 안에서 nvidia.ko 를 빌드해 sideload)는 휴면이며, 그 DKMS 빌드 도구는 BUILD_TOOLS=true 빌드에만 든다.
 #       기본 빌드는 NVIDIA 패키지(PREBAKE_DRIVER)와 build-essential·dkms(BUILD_TOOLS)를 담지 않는다.
 #       PPA·software-properties-common 은 BUILD_TOOLS=true 이거나 PREBUILD_KERNEL 빌드일 때만 담는다.
-# 생성일: 2026-04-27 | 수정일: 2026-10-27
+# 생성일: 2026-04-27 | 수정일: 2026-11-29
 # ============================================================
 FROM ubuntu:22.04
 
@@ -25,6 +25,19 @@ ENV DEBIAN_FRONTEND=noninteractive
 # INSTALL_METHOD=containerized 로 재활성할 수 있다. 전환 근거는
 # driver-installer/nvidia/ADR-001-host-install-switch.md 참조.
 ENV INSTALL_METHOD=hostnamespace
+
+# ----------------------------------------------------------- #
+# 실행 시 설치 방식 env — install Job 이 넘기며 이미지에는 기본값을 두지 않는다(entrypoint.sh 가 기본값을 정한다).
+#   NVIDIA_MODULE_FLAVOR : auto(기본, 615 이상 계열 open·그 밖 proprietary) | open | proprietary — 커널 모듈 계열
+#   NVIDIA_APT_REPO      : ubuntu(기본, 노드 Ubuntu 저장소 + graphics-drivers PPA) | cuda(NVIDIA CUDA 저장소 — 노드 릴리스의
+#                          키링·소스를 더하고 nvidia-driver-pinning-<버전>(전체 버전이면 CUDA 빌드 버전의 kcloud 고정 파일도)으로
+#                          드라이버 세트를 고정한다. DRIVER_VERSION 필수, PPA 는 더하지 않는다, 설치 전 점검은 판정 불가로 끝난다).
+#                          키링 패키지(cuda-keyring)가 함께 까는 /etc/apt/preferences.d/cuda-repository-pin-600 은 `Package: *`·`Pin: release
+#                          l=NVIDIA CUDA`·600 이라 드라이버만이 아니라 CUDA 저장소 전체를 노드 저장소보다 앞세운다 — 드라이버 설치와 이후 노드의
+#                          apt upgrade 가 dkms 를 CUDA 저장소의 1:3.x 로 올려 노드의 다른 DKMS 모듈 빌드에도 영향을 준다. ubuntu 로 바꾸면
+#                          설치기가 더한 키링(노드 표식이 있을 때)만 지운다
+#   NVIDIA_ADD_PPA       : true(기본) | false — ubuntu 저장소에서 graphics-drivers PPA 를 더할지(false 면 노드에 있는 저장소만 쓴다)
+# ----------------------------------------------------------- #
 
 # ----------------------------------------------------------- #
 # 공통 도구 + (압축된 .ko 처리용) zstd / xz

@@ -4,7 +4,7 @@
 # 상세: entrypoint.sh 함수만 source 하고 ns·apt_wait·nvidia_gpu_bindings 를 가짜로 둔다. 모든 ns 호출을 기록해
 #       허용 목록 밖의 호스트 명령이 한 번도 없는지 마지막에 단정한다(사례 9). 사례별 범위는 각 사례 머리 주석에 있다:
 #       B 헤더·빌드 도구 모의 설치, H VERSION_SOURCE=Host 채택, L 점검 로그, D 기존 드라이버 감지, 10b 실제 프로세스 실행.
-# 생성일: 2026-10-27 | 수정일: 2026-11-16
+# 생성일: 2026-10-27 | 수정일: 2026-11-29
 # ============================================================
 # shellcheck disable=SC2034
 # 파일 전체에 적용 — 전역 대입(DRIVER_VERSION·PREBUILT_ROOT 등)은 source 한 함수가 읽는다.
@@ -36,7 +36,10 @@ ns_default() {
         printf '%s\n' "${BUILD_SIM_UPGRADE_OUT}"; return 100
       fi
       printf '%s\n' "${BUILD_SIM_OUT}"; return "${BUILD_SIM_RC}" ;;
-    *"apt-get -s -y install"*)     printf '%s\n' "${SIM_OUT}"; return "${SIM_RC}" ;;
+    *"apt-get -s -y install"*)
+      # 고정 레코드를 더한 모의 설치면 apt 가 읽을 경로(/proc/<pid>/root…)로 그 파일을 읽어 둔다 — 점검이 끝나면 지워진다.
+      if [[ "$*" =~ Dir::Etc::Preferences=([^ ]+) ]]; then echo "${BASH_REMATCH[1]}" > "$tmp/simpin.path"; cat "${BASH_REMATCH[1]}" > "$tmp/simpin"; fi
+      printf '%s\n' "${SIM_OUT}"; return "${SIM_RC}" ;;
     *"apt-mark showhold"*)         printf '%s' "${HOLDS}" ;;
     *"apt-cache madison"*)         printf '%s\n' "${MADISON}" ;;
     "[[ -d /usr/src/linux-headers-"*) [[ "${HEADERS_PRESENT}" == "1" ]] ;;
@@ -53,11 +56,11 @@ apt_wait() { return "${APT_WAIT_RC}"; }
 nvidia_gpu_bindings() { echo "${GPU_BINDINGS}"; }
 TERMINATION_LOG="$tmp/term"
 reset() {
-  : > "$nscalls"; : > "$tmp/term"; mkdir -p "$tmp/prebuilt"; PREBUILT_ROOT="$tmp/prebuilt"
+  : > "$nscalls"; : > "$tmp/term"; mkdir -p "$tmp/prebuilt"; PREBUILT_ROOT="$tmp/prebuilt"; rm -f "$tmp/simpin" "$tmp/simpin.path"
   UPDATE_RC=0; SIM_OUT=""; SIM_RC=0; HOLDS=""; MADISON="$MADISON_178"; GPU_BINDINGS="1 1"
   DRIVER_VERSION=580.178.04; SKIP_ON_PASSTHROUGH=true
   BUILD_SIM_OUT=""; BUILD_SIM_RC=0; BUILD_SIM_UPGRADE_OUT=""; HEADERS_PRESENT=1; MODULES_PRESENT=1
-  APT_WAIT_RC=0; VERSION_SOURCE=Policy; LOADED_NVRM=""; DPKG_DRIVER_LINE=""
+  APT_WAIT_RC=0; VERSION_SOURCE=Policy; LOADED_NVRM=""; DPKG_DRIVER_LINE=""; NVIDIA_MODULE_FLAVOR=auto
 }
 apt_called() { grep -qE 'apt-get|apt-mark|apt-cache' "$nscalls"; }
 last_sim() { grep 'apt-get -s' "$nscalls" | tail -n1; }   # 실패 메시지용: 마지막 모의 설치 명령
@@ -69,7 +72,7 @@ rc=0; run_preflight >/dev/null 2>&1 || rc=$?
 [[ "$(cat "$tmp/term")" == "hold 된 패키지(libx11-6)"* && "$(cat "$tmp/term")" == *"Depends: libx11-6 (= 2:1.7.5-1ubuntu0.4)"* ]] \
   || { echo "FAIL case1b: term=$(cat "$tmp/term")"; exit 1; }
 grep -q 'apt-get update' "$nscalls" || { echo "FAIL case1c: 목록 갱신 없음"; exit 1; }
-grep -q -- '-s -y install --allow-downgrades nvidia-driver-580=580.178.04-0ubuntu0.22.04.1 ' "$nscalls" \
+grep -qE -- '-s -y install -o Dir::Etc::Preferences=/proc/[0-9]+/root[^ ]+ --allow-downgrades nvidia-driver-580=580.178.04-0ubuntu0.22.04.1 ' "$nscalls" \
   || { echo "FAIL case1d: $(cat "$nscalls")"; exit 1; }
 
 # (2) 모의 설치 성공 → 0, 종료 메시지 없음.
@@ -229,6 +232,33 @@ out="$(run_flow)"
   && "$out" == *"no host driver detected"* && "$out" == *"result DRIVER_VERSION=580.178.04 SKIP_DRIVER_INSTALL=0" ]] \
   || { echo "FAIL caseH5e: $out"; exit 1; }
 
+# (E1) 모듈 계열 open: 모의 설치는 설치 경로와 같은 -open 이름(메타·dkms·kernel-source)으로 한다.
+reset; NVIDIA_MODULE_FLAVOR=open
+rc=0; run_preflight >/dev/null 2>&1 || rc=$?
+grep -qE -- '-s -y install -o [^ ]+ --allow-downgrades nvidia-driver-580-open=580.178.04-0ubuntu0.22.04.1 nvidia-dkms-580-open=580.178.04-0ubuntu0.22.04.1 nvidia-kernel-source-580-open=' "$nscalls" \
+  || { echo "FAIL caseE1: rc=$rc $(last_sim)"; exit 1; }
+
+# (E2) 설치 방식 env 가 받지 않는 값이면 판정 불가(1)로 끝내고 사유를 종료 메시지에 남긴다. 호스트 명령은 부르지 않는다.
+reset; NVIDIA_MODULE_FLAVOR=closed
+rc=0; run_preflight >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 1 && "$(cat "$tmp/term")" == *"NVIDIA_MODULE_FLAVOR=closed"* && ! -s "$nscalls" ]] \
+  || { echo "FAIL caseE2: rc=$rc term=$(cat "$tmp/term") calls=$(cat "$nscalls")"; exit 1; }
+
+# (P1) 고정하는 정책은 모의 설치에도 설치 경로의 고정 파일과 같은 레코드를 더한다(새 노드에서 목록 밖 의존도 정책 버전으로 풀리게).
+#      레코드는 컨테이너 임시 파일에 두고 apt 가 /proc/<pid>/root 로 읽는다. 우선순위는 노드의 옛 고정(1001)보다 높은 1002 이고,
+#      점검이 끝나면 임시 파일은 지워진다.
+reset
+rc=0; run_preflight >/dev/null 2>&1 || rc=$?
+want_pin=$'Explanation: kcloud-operator NVIDIA driver installer policy pin\nPackage: *nvidia*\nPin: version 580.178.04-0ubuntu0.22.04.1\nPin-Priority: 1002'
+[[ "$rc" -eq 0 && "$(cat "$tmp/simpin" 2>/dev/null)" == "$want_pin" ]] || { echo "FAIL caseP1a: rc=$rc 레코드=[$(cat "$tmp/simpin" 2>/dev/null)]"; exit 1; }
+[[ "$(cat "$tmp/simpin.path")" == "/proc/$$/root/"* && ! -e "$(cat "$tmp/simpin.path")" ]] \
+  || { echo "FAIL caseP1b: 경로=[$(cat "$tmp/simpin.path")] — /proc/<pid>/root 경로가 아니거나 점검 뒤에도 남았다"; exit 1; }
+# (P2) 고정하지 않는 정책(major 만)은 레코드를 더하지 않는다.
+reset; DRIVER_VERSION=580
+rc=0; run_preflight >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 0 && ! -e "$tmp/simpin.path" ]] && grep -q -- '-s -y install nvidia-driver-580$' "$nscalls" \
+  || { echo "FAIL caseP2: rc=$rc $(last_sim)"; exit 1; }
+
 # (L1) apt 잠금 대기 실패는 목록 갱신 실패와 다른 사유로 남긴다.
 reset; APT_WAIT_RC=1
 rc=0; run_preflight >/dev/null 2>&1 || rc=$?
@@ -267,11 +297,19 @@ reset; LOADED_NVRM="NVRM version: unreadable"
 detect_existing_driver_version
 [[ -z "$EXISTING_VER" && -z "$EXISTING_VER_SOURCE" && "$EXISTING_VER_UNPARSED" == "1" ]] \
   || { echo "FAIL caseD4: ver=[$EXISTING_VER] source=[$EXISTING_VER_SOURCE] unparsed=[$EXISTING_VER_UNPARSED] (모듈 파일은 있으나 버전을 못 읽음)"; exit 1; }
+# (D5) 설치 패키지 버전에 epoch 가 붙거나 두 자리여도 업스트림 버전만 낸다. epoch(1:…)가 남으면 다운그레이드 가드가 그 값을
+#      정책보다 높다고 읽어 업그레이드를 막고, 두 자리에서 원문(revision 포함)이 남으면 같은 버전도 다르다고 읽는다.
+for c in "1:580.126.09-0ubuntu1=580.126.09" "580.142-0ubuntu1=580.142"; do
+  reset; DPKG_DRIVER_LINE="install ok installed ${c%%=*}"
+  detect_existing_driver_version
+  [[ "$EXISTING_VER" == "${c#*=}" && "$EXISTING_VER_SOURCE" == "package" ]] \
+    || { echo "FAIL caseD5: ${c%%=*} → ver=[$EXISTING_VER] source=[$EXISTING_VER_SOURCE] (${c#*=} 기대)"; exit 1; }
+done
 
-# (9) 모든 사례를 통틀어 호스트에서 실행한 명령은 허용 목록의 형태뿐이다. 금지 명령을 정규식으로 찾으면 목록에
-#     없는 변형(apt-get -y --allow-downgrades install …)이 빠져나가므로 허용하는 쪽을 닫는다. 허용: 커널 조회,
-#     목록 갱신, 모의 설치(옵션은 --allow-downgrades·--no-install-recommends·--no-upgrade 만 — hold 를 무시하는
-#     옵션이 붙으면 점검이 무의미하다), hold 목록·dpkg·apt-cache 조회, 커널 헤더·모듈 디렉터리 존재 확인, 로드된 모듈
+# (9) 모든 사례를 통틀어 호스트에서 실행한 명령은 허용 목록의 형태뿐이다. 금지 명령을 정규식으로 찾으면 목록에 없는 변형
+#     (apt-get -y --allow-downgrades install …)이 빠져나가므로 허용하는 쪽을 닫는다. 허용: 커널 조회, 목록 갱신, 모의 설치(옵션은
+#     --allow-downgrades·--no-install-recommends·--no-upgrade 와 컨테이너 임시 파일의 고정 레코드 -o Dir::Etc::Preferences=/proc/<pid>/root…
+#     만 — hold 를 무시하는 옵션이 붙으면 점검이 무의미하다), hold 목록·dpkg·apt-cache 조회, 커널 헤더·모듈 디렉터리 존재 확인, 로드된 모듈
 #     버전 조회(test -f·cat), 설치된 드라이버 패키지 조회(dpkg-query 뒤의 grep·awk·head 필터). 기록 한 줄에 &&·||·;·|
 #     나 명령 치환으로 이어 붙인 명령은 먼저 단위로 나눠 각각 판정한다 — 허용 명령에 붙은 변경 명령이 묻히지 않게 한다.
 host_cmd_violations() {   # $1: 기록 파일. 허용 목록 밖의 명령 단위를 한 줄에 하나 낸다.
@@ -279,7 +317,7 @@ host_cmd_violations() {   # $1: 기록 파일. 허용 목록 밖의 명령 단�
   local allowed=(
     '^uname -r$'
     '^apt-get update( -y)?$'
-    "^(LC_ALL=C |DEBIAN_FRONTEND=[a-z]+ )*apt-get -s -y install( --allow-downgrades| --no-install-recommends| --no-upgrade)*( ${pkg})+\$"
+    "^(LC_ALL=C |DEBIAN_FRONTEND=[a-z]+ )*apt-get -s -y install( -o Dir::Etc::Preferences=/proc/[0-9]+/root/[A-Za-z0-9._/-]+)?( --allow-downgrades| --no-install-recommends| --no-upgrade)*( ${pkg})+\$"
     '^apt-mark showhold$'
     "^apt-cache( ${arg})+\$"
     "^dpkg-query( ${arg}| ${glob}| -f='[^']*')*( 2>/dev/null)?\$"
@@ -326,8 +364,11 @@ dpkg-query -W -f='${Status} ${Version}\n' 'nvidia-driver-*' 2>/dev/null | grep '
 cat /proc/driver/nvidia/version > /etc/motd
 dpkg-query -W 'nvidia-driver-*' | tee /etc/motd
 awk '{print $1}'
+LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s -y install -o Dir::Etc::Preferences=/proc/4242/root/tmp/tmp.Ab12 --allow-downgrades nvidia-driver-580=580.178.04-0ubuntu0.22.04.1
+apt-get -s -y install -o Dir::Etc::Preferences=/etc/apt/kcloud-pin nvidia-driver-580
+apt-get -s -y install -o APT::Get::Assume-Yes=true foo
 EOF
-want=$'apt-get -y --allow-downgrades install libx11-6\napt-get -y install foo\napt-get -y install foo\napt-get -y install foo\nxargs apt-get install\napt-get -y remove bar\napt-get -s -y install --allow-change-held-packages foo\napt-mark hold libx11-6\ndpkg --configure -a\nadd-apt-repository -y ppa:graphics-drivers/ppa\napt-get -s -y install --no-upgrade --no-install-recommends --allow-change-held-packages foo\n[[ -d /etc ]]\ncat /proc/driver/nvidia/version > /etc/motd\ntee /etc/motd\nawk \'{print $1}\''
+want=$'apt-get -y --allow-downgrades install libx11-6\napt-get -y install foo\napt-get -y install foo\napt-get -y install foo\nxargs apt-get install\napt-get -y remove bar\napt-get -s -y install --allow-change-held-packages foo\napt-mark hold libx11-6\ndpkg --configure -a\nadd-apt-repository -y ppa:graphics-drivers/ppa\napt-get -s -y install --no-upgrade --no-install-recommends --allow-change-held-packages foo\n[[ -d /etc ]]\ncat /proc/driver/nvidia/version > /etc/motd\ntee /etc/motd\nawk \'{print $1}\'\napt-get -s -y install -o Dir::Etc::Preferences=/etc/apt/kcloud-pin nvidia-driver-580\napt-get -s -y install -o APT::Get::Assume-Yes=true foo'
 [[ "$(host_cmd_violations "$tmp/probe")" == "$want" ]] \
   || { echo "FAIL case9a: 허용 목록 판정이 어긋났다:"; host_cmd_violations "$tmp/probe" | sed 's/^/  /'; exit 1; }
 # 실제 기록에 적용한다. 기록이 비면 아무것도 단정하지 못하므로 모의 설치가 기록됐는지 먼저 본다.

@@ -4,7 +4,7 @@
 # 상세: operator 가 드라이버 버전을 소유한다. apt-mark manual 은 autoremove 만 막고 unattended
 #       업그레이드는 못 막으므로 Package-Blacklist 를 별도로 건다 — unattended-upgrades와
 #       graphics-drivers PPA 가 재부팅마다 드라이버를 되돌리는 경로를 차단한다.
-# 생성일: 2026-09-17
+# 생성일: 2026-09-17 | 수정일: 2026-11-29
 # ============================================================
 
 # 테스트가 경로를 바꿀 수 있게 override 가능.
@@ -24,5 +24,13 @@ Unattended-Upgrade::Package-Blacklist:: "nvidia-utils-";
 Unattended-Upgrade::Package-Blacklist:: "nvidia-firmware-";
 Unattended-Upgrade::Package-Blacklist:: "libnvidia-";
 Unattended-Upgrade::Package-Blacklist:: "xserver-xorg-video-nvidia";
+// CUDA 저장소 590 이상 계열은 계열 번호 없는 이름이라 위 접두에 걸리지 않는다 — 정확한 이름(정규식 ^…$)으로 막는다.
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-driver$";
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-dkms$";
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-firmware$";
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-headless$";
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-headless-open$";
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-headless-no-dkms$";
+Unattended-Upgrade::Package-Blacklist:: "^nvidia-headless-no-dkms-open$";
 BLK
 }

@@ -2,7 +2,8 @@
 # ============================================================
 # check-kernel-headers.sh: 커널 헤더 존재 확인 (initContainer용)
 # 상세: DKMS 빌드 전 linux-headers 설치 여부를 확인하고 없으면 설치
-# 생성일: 2026-04-13 | 수정일: 2026-10-11
+#       호스트 apt 설치에는 needrestart 가 호스트 서비스를 재시작하지 않게 NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l 를 둔다.
+# 생성일: 2026-04-13 | 수정일: 2026-11-29
 # ============================================================
 set -euo pipefail
 
@@ -17,11 +18,11 @@ if ns "test -d /usr/src/linux-headers-${KVER}"; then
 fi
 
 echo "[initContainer] linux-headers-${KVER} 없음 — 설치 시도..."
-if ns "DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-${KVER}"; then
+if ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y linux-headers-${KVER}"; then
   echo "[initContainer] linux-headers-${KVER} 설치 완료"
 else
   echo "[initContainer] linux-headers-${KVER} 실패 — linux-headers-generic 시도..." >&2
-  ns "DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-generic" || {
+  ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y linux-headers-generic" || {
     echo "[initContainer] FAIL: 커널 헤더 설치 불가 — DKMS 빌드 불가능" >&2
     exit 1
   }

@@ -5,7 +5,7 @@
 #       호출한다. 일치 커널이면 .deb 경로 출력 + exit 0, 없는 커널이면 exit 비0 을 확인한다.
 #       실제 실행 경로인 host-install entrypoint.sh(v16)를 대상으로 한다. 컨테이너 실행 없이
 #       도는 순수 bash 시험이다.
-# 생성일: 2026-09-23 | 수정일: 2026-09-27
+# 생성일: 2026-09-23 | 수정일: 2026-11-29
 # ============================================================
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -108,7 +108,7 @@ esac
 # cp·함수)는 실제로 돈다. 사용자 공간 디렉터리와 .deb 를 만들어 두 인자 호출이 성립하게 한다.
 (
   MARKER_DIR="$tmp/marker"
-  ns() { return 0; }
+  ns() { echo "$*" >> "$tmp/prebuilt-ns"; return 0; }
   apt_wait() { return 0; }
   userspace_missing_host_deps() { :; }
   mkdir -p "$tmp/opt/nvidia-deb/5.15.0-171-generic/userspace"
@@ -122,6 +122,12 @@ esac
     fail "앞선 시도의 590 잔재가 스테이징에 남았다"
   fi
   pass "복사 전 스테이징 디렉터리를 비운다"
+  # 앞선 apt 설치가 남긴 고정 파일(다른 버전)은 dpkg -i 전에 지운다 — 남으면 노드 apt 가 구운 사용자 공간을 그 버전으로 옮긴다.
+  rm_at="$(grep -n "rm -f '/etc/apt/preferences.d/kcloud-nvidia-driver-pin'" "$tmp/prebuilt-ns" | cut -d: -f1 || true)"
+  dpkg_at="$(grep -n 'dpkg -i' "$tmp/prebuilt-ns" | cut -d: -f1 || true)"
+  [[ -n "$rm_at" && -n "$dpkg_at" && "$rm_at" -lt "$dpkg_at" ]] \
+    || fail "사전 컴파일 설치가 dpkg -i 전에 남은 고정 파일을 지우지 않는다: $(cat "$tmp/prebuilt-ns")"
+  pass "사전 컴파일 설치가 남은 고정 파일을 지운다"
 )
 
 # --- 결함 수정: TARGET_PKG_OK 의 grep -c 뒤 || echo 0 제거 ---
@@ -156,6 +162,15 @@ case "$(printf 'NVRM version: 580.126.09.1\n' | parse_nvrm_version)" in
   580.126.09.1) pass "X.Y.Z.W 자리도 받는다" ;;
   *) fail "X.Y.Z.W 파싱 실패" ;;
 esac
+# open 모듈은 라벨 뒤 문구가 다르다("Open Kernel Module for <arch>") — 아키텍처 낱말(x86_64)을 버전으로 읽지 않는다.
+for c in '595.84|NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.84  Release Build  (dvs-builder@U16-I3-B03-4-3)  Thu Oct 30 06:25:33 UTC 2025' \
+         '580.95.05|NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.95.05  Release Build  (dvs-builder@U22-I3-AE18-23-3)  Tue Sep 23 09:37:52 UTC 2025'; do
+  want_open="${c%%|*}"; open_line="${c#*|}"
+  case "$(printf '%s\nGCC version:  gcc version 12.3.0\n' "$open_line" | parse_nvrm_version)" in
+    "${want_open}") pass "open 모듈 형식에서 버전을 뽑는다(${want_open})" ;;
+    *) fail "open 모듈 형식 파싱 실패: [$(printf '%s\n' "$open_line" | parse_nvrm_version)] (${want_open} 기대)" ;;
+  esac
+done
 if grep -F '\K[0-9]+\.[0-9]+\.[0-9]+' "$here/entrypoint.sh" >/dev/null; then
   fail "옛 NVRM 3-그룹 정규식이 코드에 아직 남아 있다"
 fi

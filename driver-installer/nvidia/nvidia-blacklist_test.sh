@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # ============================================================
 # nvidia-blacklist_test.sh: unattended-upgrades nvidia blacklist 적용 시험
-# 상세: write_unattended_blacklist 가 8개 nvidia 패턴을 담은 드롭인을 멱등하게 쓰는지
+# 상세: write_unattended_blacklist 가 nvidia 접두 8개와 CUDA 계열 번호 없는 이름을 담은 드롭인을 멱등하게 쓰는지
 #       검증한다. unattended-upgrades+graphics-drivers PPA 가 재부팅마다 드라이버를
 #       대역외로 되돌리는 경로의 회귀를 막는다.
-# 생성일: 2026-09-17
+# 생성일: 2026-09-17 | 수정일: 2026-11-29
 # ============================================================
 set -uo pipefail
+# root 로 실행하면 거부한다(종료 1) — 가짜 ns 가 호스트 명령 문자열(드롭인 쓰기)을 이 기계의 셸로 실제 실행한다. 건너뛰기(종료 0)는 통과로 집계되므로
+#   쓰지 않는다.
+[[ "$(id -u)" -ne 0 ]] || { echo "REFUSE: root 로 실행하지 않는다 — 일반 사용자로 실행한다" >&2; exit 1; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAILED=0
@@ -52,6 +55,23 @@ for pat in nvidia-driver- nvidia-dkms- nvidia-kernel- nvidia-compute-utils- \
            nvidia-utils- nvidia-firmware- libnvidia- xserver-xorg-video-nvidia; do
   check "패턴 포함: ${pat}" yes \
     "$(grep -q -- "\"${pat}" "${TMPFILE}" && echo yes || echo no)"
+done
+
+# unattended-upgrades 는 항목마다 re.match(항목, 패키지 이름)으로 고른다(이름 앞에 맞춘 정규식). CUDA 저장소 590 이상 계열의 계열 번호 없는 드라이버
+# 이름도 걸려야 하고, 정확한 이름 항목이 드라이버가 아닌 패키지까지 넓히지는 않는다.
+blocked() {
+  local name="$1" pat
+  while IFS= read -r pat; do
+    [[ "${name}" =~ ^${pat#^} ]] && return 0
+  done < <(sed -n 's/^Unattended-Upgrade::Package-Blacklist:: "\(.*\)";$/\1/p' "${TMPFILE}")
+  return 1
+}
+for name in nvidia-driver nvidia-driver-open nvidia-dkms nvidia-dkms-open nvidia-firmware nvidia-headless nvidia-headless-open \
+            nvidia-headless-no-dkms nvidia-headless-no-dkms-open nvidia-kernel-common nvidia-kernel-source-open libnvidia-gl nvidia-driver-580; do
+  check "차단: ${name}" yes "$(blocked "${name}" && echo yes || echo no)"
+done
+for name in nvidia-container-toolkit nvidia-modprobe nvidia-driverx; do
+  check "차단 안 함: ${name}" no "$(blocked "${name}" && echo yes || echo no)"
 done
 
 check "Unattended-Upgrade::Package-Blacklist 형식" yes \

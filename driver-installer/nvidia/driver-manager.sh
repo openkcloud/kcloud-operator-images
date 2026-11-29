@@ -2,7 +2,7 @@
 # ============================================================
 # driver-manager.sh: initContainer에서 실행 — 기존 커널 모듈 완전 해제
 # 상세: NVIDIA GPU Operator 의 k8s-driver-manager 패턴을 참조한다.
-# 생성일: 2026-04-15 | 수정일: 2026-10-11
+# 생성일: 2026-04-15 | 수정일: 2026-11-29
 # ============================================================
 set -euo pipefail
 
@@ -122,7 +122,8 @@ if [[ -n "$CONFLICTS" ]]; then
       log_warn "잔존 apt 패키지 감지: $PKG ($VER) — desired major $DESIRED_MAJOR 와 충돌 가능"
       if [[ "${FORCE_APT_PURGE:-0}" == "1" ]]; then
         log_info "FORCE_APT_PURGE=1 → $PKG 제거 시도"
-        ns "DEBIAN_FRONTEND=noninteractive apt-get remove --purge -y $PKG" || log_error "$PKG 제거 실패"
+        # needrestart 가 제거 뒤 호스트 서비스를 재시작하지 않게 한다(entrypoint.sh 의 HOST_PKG_ENV 와 같은 값).
+        ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get remove --purge -y $PKG" || log_error "$PKG 제거 실패"
       else
         log_warn "  조치 (수동): ssh <user>@<node> 후 sudo apt-get remove --purge -y $PKG"
       fi
@@ -141,7 +142,10 @@ fi
 
 CURRENT_VER=""
 if ns "test -f /proc/driver/nvidia/version" 2>/dev/null; then
-  CURRENT_VER=$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | grep -oP 'NVRM version: \K[0-9]+\.[0-9]+\.[0-9]+' || true)
+  # "NVRM version:" 줄에서 버전 꼴(X.Y·X.Y.Z·X.Y.Z.W)인 첫 낱말을 고른다 — entrypoint.sh 의 parse_nvrm_version 과 같은 규칙이다(라벨과 버전 사이
+  # 문구가 모듈 계열마다 다르다: proprietary "NVIDIA UNIX x86_64 Kernel Module  580.126.09", open "NVIDIA UNIX Open Kernel Module for x86_64  595.84").
+  CURRENT_VER=$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | awk '!v && /NVRM version:/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+(\.[0-9]+)+$/) { v = $i; break } }
+            END { if (v != "") print v }' || true)
 fi
 
 if [[ -z "$CURRENT_VER" ]]; then

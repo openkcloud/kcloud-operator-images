@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================
-# held-conflict_test.sh: hold 된 호스트 패키지가 설치를 막는 경우를 판정·보고하는지 시험
+# held-conflict_test.sh: hold 된 호스트 패키지가 설치를 막는 경우(종료 코드 3)와 정책 버전이 저장소에 없는 경우(종료 코드 4)를 판정·보고하는지 시험
 # 상세: entrypoint.sh 함수만 source 하고 ns·apt_wait 를 가짜로 둔다. apt 출력 고정 데이터는 Ubuntu 22.04
 #       컨테이너에서 실측한 원문(A 간접 의존, B 목록에 hold 패키지, N hold 없음)이다. 가드 뒤에 정의된
 #       install_and_activate_driver 본문과 실행부의 설치 블록은 sed 로 뽑아 실제 코드를 실행한다 — 글자 확인만으로는
 #       반환값·종료 코드를 바꾸는 변경을 잡지 못한다. 사례별 범위는 각 사례 머리 주석(M·14 포함)에 있다.
-# 생성일: 2026-10-27 | 수정일: 2026-11-16
+# 생성일: 2026-10-27 | 수정일: 2026-11-29
 # ============================================================
 # shellcheck disable=SC2034
 # 파일 전체에 적용 — 전역 대입(DRIVER_VERSION·TERMINATION_LOG 등)은 source 한 함수가 읽는다.
@@ -185,7 +185,7 @@ unset -f install_and_activate_driver
 eval "$body12"
 [[ "$(type -t install_and_activate_driver)" == "function" ]] \
   || { echo "FAIL case12: 뽑은 본문을 eval 해도 install_and_activate_driver 가 함수로 정의되지 않았다"; exit 1; }
-for want in 3 2 1; do
+for want in 4 3 2 1; do
   rc=0
   ( select_prebuilt_deb() { return 1; }; install_driver_pkg_on_host() { return "${want}"; }
     install_and_activate_driver nvidia-driver-580 580 ) >/dev/null 2>&1 || rc=$?
@@ -251,6 +251,55 @@ rc=0; run_block 3 defer || rc=$?
 rc=0; run_block 1 defer || rc=$?
 [[ "$rc" -eq 0 && ! -s "$TERMINATION_LOG" && -s "$marks" ]] \
   || { echo "FAIL case14e: rc=$rc (0 기대), 종료 메시지=[$(cat "$TERMINATION_LOG")], 마커=[$(cat "$marks")] (남아야 한다)"; exit 1; }
+# 14f: 저장소 버전 부재(4)는 유예가 가능한 호스트에서도 유예 없이 종료 코드 4 와 그 사유다.
+rc=0; ( INSTALL_FAIL_MSG="부재 사유 Y"; run_block 4 defer ) || rc=$?
+[[ "$rc" -eq 4 && "$(cat "$TERMINATION_LOG")" == "부재 사유 Y" && ! -s "$marks" ]] \
+  || { echo "FAIL case14f: rc=$rc (4 기대), 종료 메시지=[$(cat "$TERMINATION_LOG")], 마커=[$(cat "$marks")]"; exit 1; }
+
+# (V1) 정책 버전(580.126.09)이 저장소에 없으면: 받기 실패 없는 목록 갱신 뒤(APT_UPDATE_OK=1)이고 PPA 추가가 실패하지 않았을 때만 4
+#      (EXIT_VERSION_UNAVAILABLE), 갱신 상태를 모르거나 받기·PPA 실패가 있었으면 종전대로 2. 어느 쪽도 설치하지 않고 사유에 정책 버전을 남긴다.
+for c in "1 0 4" "0 0 2" "1 1 2"; do
+  read -r upd ppa want <<< "$c"
+  reset; DRIVER_VERSION=580.126.09; MADISON="$MADISON_BOTH"; APT_UPDATE_OK="$upd"; NVIDIA_PPA_ADD_FAILED="$ppa"; INSTALL_FAIL_MSG=""
+  rc=0; install_driver_pkg_on_host nvidia-driver-580 >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq "$want" && ! -s "$installs" && "$INSTALL_FAIL_MSG" == *"580.126.09"* ]] \
+    || { echo "FAIL caseV1: [갱신=$upd PPA실패=$ppa] rc=$rc ($want 기대) msg=[$INSTALL_FAIL_MSG]"; exit 1; }
+done
+unset APT_UPDATE_OK NVIDIA_PPA_ADD_FAILED
+# (V2) 후보 루프: 첫 후보가 4 면 다음 후보를 시도하지 않고 VERSION_UNAVAILABLE·PIN_FAILED 를 세운다.
+: > "$calls"
+got="$( install_and_activate_driver() { echo "$1" >> "$calls"; return 4; }
+        DRIVER_CANDIDATES=(nvidia-driver-580 nvidia-driver-570); install_from_candidates >/dev/null 2>&1
+        echo "${VERSION_UNAVAILABLE}${PIN_FAILED}${HOLD_CONFLICT}${INSTALL_SUCCESS}" )"
+[[ "$got" == "1100" && "$(wc -l < "$calls" | tr -d ' ')" == "1" ]] || { echo "FAIL caseV2: 표식=[$got] 시도=$(wc -l < "$calls")"; exit 1; }
+# (V3) 실패 종료: VERSION_UNAVAILABLE=1 이면 종료 코드 4 와 설치 경로의 사유. 종료 코드 4 는 그 함수 안 한 곳에서만 낸다.
+: > "$TERMINATION_LOG"
+rc=0; ( HOLD_CONFLICT=0; VERSION_UNAVAILABLE=1; INSTALL_FAIL_MSG="부재 사유 X"; exit_install_failed ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 4 && "$(cat "$TERMINATION_LOG")" == "부재 사유 X" ]] || { echo "FAIL caseV3: rc=$rc term=[$(cat "$TERMINATION_LOG")]"; exit 1; }
+[[ "${EXIT_VERSION_UNAVAILABLE}" == "4" && "$(grep -cF 'exit "${EXIT_VERSION_UNAVAILABLE}"' "$ep")" == "1" \
+   && "$(grep -cF 'exit "${EXIT_VERSION_UNAVAILABLE}"' <<< "$fn")" == "1" ]] || { echo "FAIL caseV3: 종료 코드 4 가 exit_install_failed 안의 한 곳이 아니다"; exit 1; }
+# (V4) 우연한 4: ns 는 호스트 명령의 종료 상태를 그대로 돌려주므로 실행부의 맨 호출(CURRENT_KERNEL=$(ns "uname -r"))이 set -e 로 4 로 끝날 수
+#      있다(트랩 없이 4 — 대조). 실행부의 EXIT 트랩이 그 경우를 1 로 바꾸고, exit_install_failed 의 의도한 4 는 그대로 둔다.
+trapline="$(grep -m1 '^trap .*EXIT_VERSION_UNAVAILABLE.* EXIT$' "$ep")"
+kline="$(grep -m1 '^CURRENT_KERNEL=$(ns "uname -r")$' "$ep")"
+[[ -n "$trapline" && -n "$kline" ]] || { echo "FAIL caseV4: 트랩·실행부 줄을 못 뽑았다"; exit 1; }
+# 하위 셸은 || 뒤에 두지 않는다 — 그 자리에서는 set -e 가 꺼진다. 실행부의 그 줄은 후보 루프 전이라 VERSION_UNAVAILABLE 이 아직 없다 — 앞 사례가 이
+# 셸에 남긴 값을 지워 미설정 상태에서 돌린다.
+unset VERSION_UNAVAILABLE
+( set -Eeuo pipefail; ns() { return 4; }; eval "$kline"; exit 0 ) >/dev/null 2>&1; rc=$?
+[[ "$rc" -eq 4 ]] || { echo "FAIL caseV4: 대조(트랩 없음) rc=$rc (4 기대)"; exit 1; }
+( set -Eeuo pipefail; eval "$trapline"; ns() { return 4; }; eval "$kline"; exit 0 ) >/dev/null 2>&1; rc=$?
+[[ "$rc" -eq 1 ]] || { echo "FAIL caseV4: 우연한 4 가 rc=$rc 로 나갔다(1 기대)"; exit 1; }
+rc=0; ( eval "$trapline"; HOLD_CONFLICT=0; VERSION_UNAVAILABLE=1; INSTALL_FAIL_MSG=x; exit_install_failed ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 4 ]] || { echo "FAIL caseV4: 의도한 4 가 rc=$rc 로 바뀌었다"; exit 1; }
+# (V5) 목록 갱신: apt-get update 는 받기 실패에도 0 이라 출력에 받기 실패(Err:·Failed to fetch·Some index files)가 없을 때만 APT_UPDATE_OK=1.
+for c in "0|Hit:1 http://archive.example jammy InRelease|1" "0|W: Failed to fetch http://x.example/dists/jammy/InRelease  Could not resolve 'x.example'|0" \
+         "0|Err:1 http://x.example jammy InRelease|0" "100|E: The repository 'http://x.example jammy Release' is not signed.|0" \
+         "0|W: Some index files failed to download. They have been ignored, or old ones used instead.|0"; do
+  IFS='|' read -r urc uout want <<< "$c"
+  got="$( ns() { printf '%s\n' "$uout"; return "$urc"; }; apt_update >/dev/null 2>&1; echo "${APT_UPDATE_OK}" )"
+  [[ "$got" == "$want" ]] || { echo "FAIL caseV5: [rc=$urc $uout] APT_UPDATE_OK=$got ($want 기대)"; exit 1; }
+done
 
 # (M1) hold 지목은 의존 대상(오른쪽)이 먼저고, 대상 쪽에 hold 가 없을 때만 요구하는 쪽(왼쪽)을 쓴다. Breaks·Conflicts 로
 #      막힌 거절은 그 줄이 메시지에 실린다.
