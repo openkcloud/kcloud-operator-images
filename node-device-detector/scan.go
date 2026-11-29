@@ -2,7 +2,7 @@
 // scan.go: 노드 디바이스 스캔 능력 (PCI/드라이버/벤더 감지 → Snapshot)
 // 상세: 5벤더(NVIDIA/Furiosa Warboy/RNGD/Rebellions/Tenstorrent) PCI·드라이버 감지 로직 +
 // 공통 호스트 FS 헬퍼. 매 주기 1회 스캔해 Snapshot 을 만들고 소비자가 공유한다.
-// 생성일: 2026-03-25 | 수정일: 2026-10-27
+// 생성일: 2026-03-25 | 수정일: 2026-11-29
 // ============================================================
 package main
 
@@ -83,7 +83,7 @@ func hostExists(p string) bool {
 // /sys/bus/pci/devices/<addr>/driver 심볼릭 링크의 base(예: "vfio-pci", "nvidia", "nouveau").
 // 링크가 없으면(바인딩 안 됨) 빈 문자열을 반환한다.
 func pciDriverBound(addr string) string {
-	target, err := os.Readlink(H("/sys/bus/pci/devices/" + addr + "/driver"))
+	target, err := os.Readlink(H(filepath.Join(hostSysPciDevices, addr, "driver")))
 	if err != nil {
 		return ""
 	}
@@ -488,6 +488,8 @@ var (
 	hostSysPciDevices   = "/sys/bus/pci/devices"
 	hostSysModule       = "/sys/module"
 	hostVarDpkgStatus   = "/var/lib/dpkg/status"
+	hostVarLibDkms      = "/var/lib/dkms"
+	hostProcOsrelease   = "/proc/sys/kernel/osrelease" // 실행 커널. H() 는 /proc 를 그대로 둔다(컨테이너와 호스트가 커널을 공유)
 	markerDir           = "/var/lib/kcloud-operator"
 	legacyMarkerDir     = "/var/lib/npu-operator"
 	hostProcNvrmVers    = "/proc/driver/nvidia/version"
@@ -973,10 +975,14 @@ func ttDriverLoaded() bool {
 		fileExists(H("/sys/module/tt_kmd"))
 }
 
+// ttShortVersion 은 Tenstorrent 드라이버 버전을 1) 로드된 커널 모듈(sysfs) 2) 실행 커널에 DKMS 로 설치된 버전 3) dpkg 의
+// tenstorrent-dkms 패키지 순으로 읽는다. 설치기는 DKMS 로 직접 설치하고 dpkg 기록을 남기지 않으므로, 모듈이 없을 때(미적재·재부팅
+// 뒤) 이름에 tenstorrent 가 든 아무 패키지나 집으면 옛 tenstorrent-dkms(예: 2.8.0)나 도구 패키지(tenstorrent-tools)의 버전을
+// 드라이버 버전으로 보고한다.
 func ttShortVersion() (short, detail string) {
 	// 1) 커널 모듈 버전 우선
 	for _, mn := range []string{"tenstorrent", "tt_kmd"} {
-		if v := readFileTrim(H("/sys/module/" + mn + "/version")); v != "" {
+		if v := readFileTrim(H(filepath.Join(hostSysModule, mn, "version"))); v != "" {
 			if reSemverish.MatchString(v) {
 				short = v
 			}
@@ -984,7 +990,14 @@ func ttShortVersion() (short, detail string) {
 			return short, detail
 		}
 	}
-	// 2) dpkg 에서 tenstorrent 관련 패키지 조회
+	// 2) 실행 커널의 DKMS 설치 버전
+	if v := ttDkmsVersion(); v != "" {
+		if reSemverish.MatchString(v) {
+			short = v
+		}
+		return short, fmt.Sprintf("dkms=%s", v)
+	}
+	// 3) dpkg 의 드라이버 패키지(tenstorrent-dkms)만 본다
 	data, err := os.ReadFile(H(hostVarDpkgStatus))
 	if err != nil {
 		return "", ""
@@ -992,8 +1005,7 @@ func ttShortVersion() (short, detail string) {
 	lines := strings.Split(string(data), "\n")
 	var pkg, ver, status string
 	flush := func() {
-		if pkg != "" && ver != "" && strings.Contains(status, "ok installed") &&
-			strings.Contains(pkg, "tenstorrent") {
+		if pkg == "tenstorrent-dkms" && ver != "" && strings.Contains(status, "ok installed") {
 			if short == "" && reSemverish.MatchString(ver) {
 				short = ver
 			}
@@ -1018,6 +1030,40 @@ func ttShortVersion() (short, detail string) {
 	}
 	flush()
 	return short, detail
+}
+
+// ttDkmsVersion 은 실행 커널에 DKMS 로 설치된 tenstorrent 모듈 버전을 낸다. DKMS 가 install 때 만드는 kernel-<커널>-<arch>
+// 링크(→ <버전>/<커널>/<arch>)를 먼저 따른다 — build 만 되고 install 되지 않은 버전에는 링크가 없다. 링크가 없으면 실행 커널에
+// 빌드된 모듈(/var/lib/dkms/tenstorrent/<버전>/<커널>/<arch>/module/tenstorrent.ko*, 압축 모듈 포함)의 버전이 하나뿐일 때 그
+// 버전을 낸다. 그 밖에는 "".
+func ttDkmsVersion() string {
+	kernel := readFileTrim(H(hostProcOsrelease))
+	if kernel == "" {
+		return ""
+	}
+	base := H(filepath.Join(hostVarLibDkms, "tenstorrent"))
+	links, _ := filepath.Glob(filepath.Join(base, "kernel-"+kernel+"-*"))
+	for _, l := range links {
+		// 이름이 접두로 겹치는 다른 커널(…-generic-64k)의 링크도 glob 에 걸리므로 대상의 커널 부분이 실행 커널일 때만 따른다.
+		if t, err := os.Readlink(l); err == nil {
+			if p := strings.Split(t, "/"); len(p) == 3 && p[1] == kernel {
+				return p[0]
+			}
+		}
+	}
+	mods, _ := filepath.Glob(filepath.Join(base, "*", kernel, "*", "module", "tenstorrent.ko*"))
+	vers := map[string]bool{}
+	for _, m := range mods {
+		if rel, err := filepath.Rel(base, m); err == nil {
+			vers[strings.SplitN(rel, string(filepath.Separator), 2)[0]] = true
+		}
+	}
+	if len(vers) == 1 {
+		for v := range vers {
+			return v
+		}
+	}
+	return ""
 }
 
 /* ---------- NVIDIA 감지 ---------- */
@@ -1088,7 +1134,7 @@ func nvidiaKernelPresent() bool {
 	if fileExists(H("/proc/driver/nvidia/version")) {
 		return true
 	}
-	if fileExists(H("/sys/module/nvidia")) {
+	if fileExists(H(filepath.Join(hostSysModule, "nvidia"))) {
 		return true
 	}
 	if fileExists(H("/dev/nvidiactl")) {
@@ -1185,10 +1231,12 @@ func nvidiaShortVersion() (short string, detail string) {
 	return "", detail
 }
 
-// 최종 로드 판정: "장치 + 커널 드라이버 + 유저랜드/툴킷" 이 모두 있어야 true
+// 최종 로드 판정: "nvidia 드라이버에 바인딩된 장치 + 커널 드라이버 + 유저랜드/툴킷" 이 모두 있어야 true.
+// 장치가 전부 vfio-pci 인 패스스루 노드에서 NVML 사용자가 모듈을 잠깐 올려도 바인딩된 장치가 없어 false 다.
 func nvidiaDriverLoaded() bool {
-	// 1) 물리 장치 존재
-	hasDevice := nvidiaPciCount() > 0
+	// 1) nvidia 드라이버에 바인딩된 물리 장치 존재(PCI driver 링크 기준)
+	_, _, nvidiaBound, _ := nvidiaBindingSummary()
+	hasBoundDevice := nvidiaBound > 0
 
 	// 2) 커널 드라이버(모듈/캐릭터 디바이스/버전) 존재
 	hasKernel := nvidiaKernelPresent()
@@ -1196,7 +1244,7 @@ func nvidiaDriverLoaded() bool {
 	// 3) 유저랜드/툴킷 존재(바이너리 or dpkg 패키지)
 	hasToolkit := nvidiaUserlandPresent() || nvidiaToolkitPkgInstalled() || nvidiaPkgInstalled()
 
-	return hasDevice && hasKernel && hasToolkit
+	return hasBoundDevice && hasKernel && hasToolkit
 }
 
 /* ---------- 공통 디텍트 ---------- */
@@ -1276,7 +1324,7 @@ func detect() (out []Detected) {
 		ncnt = nPci
 	}
 
-	nLoaded := nvidiaDriverLoaded() // '로드됨'은 커널/드라이버 기준(모듈+버전+bound≥1)
+	nLoaded := nvidiaDriverLoaded() // '로드됨'은 nvidia 에 바인딩된 장치 ≥1 + 커널 드라이버 + 유저랜드 기준
 	if ncnt > 0 || nLoaded {
 		short, det := "", ""
 		// 로드되지 않은 경우엔 버전 문자열을 빈 값으로 유지(오탐 방지)

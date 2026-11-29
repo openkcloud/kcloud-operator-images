@@ -1,9 +1,10 @@
 // ============================================================
 // scan_test.go: 스캔 헬퍼 단위 테스트
 // 상세: migLgip() 의 nvidia-smi 부재 경로(CI) 검증 + parseMigObservation 의 fail-closed
-// 판정 단위 테스트 + Rebellions 드라이버 버전 탐지(커널 모듈 우선·rebellions-dkms 패키지).
+// 판정 단위 테스트 + Rebellions 드라이버 버전 탐지(커널 모듈 우선·rebellions-dkms 패키지) + Tenstorrent 드라이버 버전
+// 탐지(커널 모듈 → 실행 커널의 DKMS 설치 버전 → tenstorrent-dkms 패키지) + NVIDIA 로드 판정(nvidia 에 바인딩된 장치 필요).
 // 픽스처는 worker1 A30(nvidia-smi 580 계열)·worker4 ATOM+(rebellions-dkms 3.0.0) 실측 형식을 쓴다.
-// 생성일: 2026-07-23 | 수정일: 2026-11-16
+// 생성일: 2026-07-23 | 수정일: 2026-11-29
 // ============================================================
 package main
 
@@ -378,6 +379,63 @@ func TestNvidiaOnDiskVersion_None(t *testing.T) {
 	}
 }
 
+/* ---------- NVIDIA 로드 판정 ---------- */
+
+// fakeNvidiaHost 는 PCI 트리와 sysfs 모듈 경로를 임시 호스트 루트로 돌리고, 커널 모듈 디렉터리와 유저랜드 증거(nvidia-smi)를
+// 둔다. 반환값은 가짜 PCI 트리의 루트다.
+func fakeNvidiaHost(t *testing.T) string {
+	t.Helper()
+	root := fakeSysfsPci(t)
+	oldMod := hostSysModule
+	hostSysModule = "/module"
+	t.Cleanup(func() { hostSysModule = oldMod })
+	writeHostFile(t, filepath.Join(hostSysModule, "nvidia", "version"), "580.126.09\n")
+	writeHostFile(t, "/usr/bin/nvidia-smi", "")
+	return root
+}
+
+// fakePciBind 는 가짜 PCI 장치에 sysfs 와 같은 모양의 driver 링크(→ .../drivers/<이름>)를 만든다.
+func fakePciBind(t *testing.T, root, addr, driver string) {
+	t.Helper()
+	if err := os.Symlink("../../../bus/pci/drivers/"+driver, filepath.Join(root, addr, "driver")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 로드 판정은 nvidia 드라이버에 바인딩된 NVIDIA 장치가 하나 이상 있어야 한다. 모든 사례에 모듈·유저랜드 증거가 있다 — 장치가
+// 전부 vfio-pci 인 패스스루 노드에서 NVML 사용자가 모듈을 잠깐 올린 상태이며, 이때 로드로 보면 드라이버 업그레이드 상태가
+// 오르내렸다. 장치 주소는 실 sysfs 에 있을 수 없는 도메인(ffff)이라, driver 링크를 실 sysfs 에서 읽는 회귀가 GPU 가 있는 빌드
+// 호스트에서만 우연히 통과하지 않는다.
+func TestNvidiaDriverLoadedNeedsBoundDevice(t *testing.T) {
+	const a, b = "ffff:18:00.0", "ffff:86:00.0"
+	gpu := func(t *testing.T, root, addr, driver string) {
+		t.Helper()
+		fakePciDev(t, root, addr, "0x10de", "0x20b7", "0x030200") // A30
+		if driver != "" {
+			fakePciBind(t, root, addr, driver)
+		}
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, root string)
+		want  bool
+	}{
+		{"장치가 nvidia 에 바인딩", func(t *testing.T, r string) { gpu(t, r, a, "nvidia") }, true},
+		{"한 장치만 nvidia 에 바인딩(나머지는 vfio-pci)", func(t *testing.T, r string) { gpu(t, r, a, "vfio-pci"); gpu(t, r, b, "nvidia") }, true},
+		{"모든 장치가 vfio-pci", func(t *testing.T, r string) { gpu(t, r, a, "vfio-pci"); gpu(t, r, b, "vfio-pci") }, false},
+		{"드라이버에 바인딩되지 않은 장치", func(t *testing.T, r string) { gpu(t, r, a, "") }, false},
+		{"NVIDIA 장치 없음", func(t *testing.T, r string) { fakePciDev(t, r, "ffff:af:00.0", "0x1ed2", "0x0000", "0x120000") }, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.setup(t, fakeNvidiaHost(t))
+			if got := nvidiaDriverLoaded(); got != c.want {
+				t.Fatalf("nvidiaDriverLoaded() = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 /* ---------- Rebellions 드라이버 버전 ---------- */
 
 // fakeSysModule 은 hostSysModule 을 임시 디렉터리로 돌린다. H() 는 "/sys/" 접두를 그대로 두므로
@@ -449,6 +507,144 @@ func TestRblnShortVersionIgnoresNonDriverPackages(t *testing.T) {
 func TestRblnShortVersionEmptyWithoutSources(t *testing.T) {
 	fakeSysModule(t)
 	if short, detail := rblnShortVersion(); short != "" || detail != "" {
+		t.Fatalf("short=%q detail=%q, want 빈 값", short, detail)
+	}
+}
+
+/* ---------- Tenstorrent 드라이버 버전 ---------- */
+
+// fakeTTHost 는 호스트 접두·sysfs 모듈·실행 커널 경로를 임시 디렉터리로 돌리고 실행 커널 이름을 쓴다. H() 는 /proc·/sys 접두를
+// 그대로 두므로 두 경로는 접두가 없는 이름으로 바꿔야 가짜 트리를 볼 수 있다.
+func fakeTTHost(t *testing.T, kernel string) {
+	t.Helper()
+	tmp := t.TempDir()
+	oldPrefix, oldMod, oldRel := hostPrefix, hostSysModule, hostProcOsrelease
+	hostPrefix, hostSysModule, hostProcOsrelease = tmp, "/module", "/osrelease"
+	t.Cleanup(func() { hostPrefix, hostSysModule, hostProcOsrelease = oldPrefix, oldMod, oldRel })
+	writeHostFile(t, hostProcOsrelease, kernel+"\n")
+}
+
+// fakeTTDkms 는 DKMS 트리에 <버전>/<커널>/x86_64/module/<모듈 파일> 을 만든다.
+func fakeTTDkms(t *testing.T, ver, kernel, file string) {
+	t.Helper()
+	writeHostFile(t, filepath.Join(hostVarLibDkms, "tenstorrent", ver, kernel, "x86_64", "module", file), "ko")
+}
+
+const (
+	// 설치기가 DKMS 로 2.11.0 을 깐 뒤에도 dpkg 에 남은 옛 패키지와 도구 패키지. 드라이버 버전으로 집으면 틀리도록 버전을 다르게 준다.
+	dpkgTTStaleDkms = "Package: tenstorrent-dkms\nVersion: 2.8.0\nStatus: install ok installed\n\n"
+	dpkgTTTools     = "Package: tenstorrent-tools\nVersion: 1.3.0\nStatus: install ok installed\n\n"
+)
+
+// 모듈이 올라와 있으면 DKMS·dpkg 와 무관하게 sysfs 버전이다.
+func TestTtShortVersionPrefersKernelModule(t *testing.T) {
+	fakeTTHost(t, "5.15.0-204-generic")
+	writeHostFile(t, filepath.Join(hostSysModule, "tenstorrent", "version"), "2.11.0\n")
+	fakeTTDkms(t, "2.8.0", "5.15.0-204-generic", "tenstorrent.ko")
+	writeHostFile(t, hostVarDpkgStatus, dpkgTTStaleDkms)
+	if short, detail := ttShortVersion(); short != "2.11.0" || detail != "2.11.0" {
+		t.Fatalf("short=%q detail=%q, want 2.11.0 / 2.11.0 (모듈 버전 우선)", short, detail)
+	}
+}
+
+// 실측 사례: 모듈 미적재(재부팅 뒤)에 설치기가 DKMS 로 깐 2.11.0 이 실행 커널에 있고, dpkg 에는 옛 tenstorrent-dkms 2.8.0 이
+// 남아 있었다. 다른 커널의 DKMS 빌드(2.8.0)도 보지 않는다. 압축 모듈(.ko.zst)도 설치로 본다.
+func TestTtShortVersionFallsBackToRunningKernelDkms(t *testing.T) {
+	for _, file := range []string{"tenstorrent.ko", "tenstorrent.ko.zst"} {
+		t.Run(file, func(t *testing.T) {
+			fakeTTHost(t, "5.15.0-204-generic")
+			fakeTTDkms(t, "2.11.0", "5.15.0-204-generic", file)
+			fakeTTDkms(t, "2.8.0", "5.15.0-198-generic", "tenstorrent.ko")
+			writeHostFile(t, hostVarDpkgStatus, dpkgTTStaleDkms+dpkgTTTools)
+			if short, detail := ttShortVersion(); short != "2.11.0" || detail != "dkms=2.11.0" {
+				t.Fatalf("short=%q detail=%q, want 2.11.0 / dkms=2.11.0 (실행 커널의 DKMS 설치 버전)", short, detail)
+			}
+		})
+	}
+}
+
+// 실행 커널에 여러 버전이 빌드돼 있으면 DKMS 가 설치 버전으로 표시한 kernel-<커널>-<arch> 링크를 따른다. 링크가 없으면 고르지 않고
+// 다음 단계(dpkg)로 간다.
+func TestTtShortVersionDkmsAmbiguousFollowsInstalledLink(t *testing.T) {
+	fakeTTHost(t, "5.15.0-204-generic")
+	fakeTTDkms(t, "2.8.0", "5.15.0-204-generic", "tenstorrent.ko")
+	fakeTTDkms(t, "2.11.0", "5.15.0-204-generic", "tenstorrent.ko")
+	writeHostFile(t, hostVarDpkgStatus, dpkgTTStaleDkms)
+	if short, _ := ttShortVersion(); short != "2.8.0" {
+		t.Fatalf("링크 없음: short=%q, want 2.8.0 (DKMS 를 고르지 못하면 tenstorrent-dkms 패키지)", short)
+	}
+	link := H(filepath.Join(hostVarLibDkms, "tenstorrent", "kernel-5.15.0-204-generic-x86_64"))
+	if err := os.Symlink("2.11.0/5.15.0-204-generic/x86_64", link); err != nil {
+		t.Fatal(err)
+	}
+	if short, detail := ttShortVersion(); short != "2.11.0" || detail != "dkms=2.11.0" {
+		t.Fatalf("링크 있음: short=%q detail=%q, want 2.11.0 / dkms=2.11.0", short, detail)
+	}
+}
+
+// DKMS 설치 링크(kernel-<커널>-<arch>)가 설치된 버전을 가리킨다. 링크가 있으면 빌드된 버전이 하나뿐이어도 링크를 따라, build 만 되고
+// install 되지 않은 버전을 설치된 버전으로 보지 않는다. 링크가 없을 때만 실행 커널에 빌드된 버전이 하나인지로 판단한다.
+func TestTtDkmsVersionFollowsInstallLinkFirst(t *testing.T) {
+	const k = "5.15.0-204-generic"
+	link := func(t *testing.T, name, target string) {
+		t.Helper()
+		l := H(filepath.Join(hostVarLibDkms, "tenstorrent", name))
+		if err := os.MkdirAll(filepath.Dir(l), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T)
+		want  string
+	}{
+		{"링크 없음, 빌드된 버전 하나", func(t *testing.T) {
+			fakeTTDkms(t, "2.11.0", k, "tenstorrent.ko")
+		}, "2.11.0"},
+		{"링크 없음, 빌드된 버전 둘", func(t *testing.T) {
+			fakeTTDkms(t, "2.8.0", k, "tenstorrent.ko")
+			fakeTTDkms(t, "2.11.0", k, "tenstorrent.ko")
+		}, ""},
+		{"링크가 빌드된 하나와 다른 버전을 가리킴", func(t *testing.T) {
+			fakeTTDkms(t, "2.11.0", k, "tenstorrent.ko")
+			link(t, "kernel-"+k+"-x86_64", "2.8.0/"+k+"/x86_64")
+		}, "2.8.0"},
+		{"이름이 접두로 겹치는 다른 커널의 링크는 따르지 않음", func(t *testing.T) {
+			fakeTTDkms(t, "2.11.0", k, "tenstorrent.ko")
+			link(t, "kernel-"+k+"-64k-aarch64", "2.8.0/"+k+"-64k/aarch64")
+		}, "2.11.0"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fakeTTHost(t, k)
+			c.setup(t)
+			if got := ttDkmsVersion(); got != c.want {
+				t.Fatalf("ttDkmsVersion() = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// 다른 커널에만 DKMS 빌드가 있으면 dpkg 로 간다. dpkg 는 tenstorrent-dkms 만 드라이버로 보고 tenstorrent-tools 는 보지 않는다.
+func TestTtShortVersionDpkgOnlyDriverPackage(t *testing.T) {
+	fakeTTHost(t, "5.15.0-204-generic")
+	fakeTTDkms(t, "2.11.0", "5.15.0-198-generic", "tenstorrent.ko")
+	writeHostFile(t, hostVarDpkgStatus, dpkgTTTools+dpkgTTStaleDkms)
+	if short, detail := ttShortVersion(); short != "2.8.0" || detail != "driver=2.8.0" {
+		t.Fatalf("short=%q detail=%q, want 2.8.0 / driver=2.8.0", short, detail)
+	}
+	writeHostFile(t, hostVarDpkgStatus, dpkgTTTools)
+	if short, detail := ttShortVersion(); short != "" || detail != "" {
+		t.Fatalf("short=%q detail=%q, want 빈 값(도구 패키지는 드라이버가 아니다)", short, detail)
+	}
+}
+
+func TestTtShortVersionEmptyWithoutSources(t *testing.T) {
+	fakeTTHost(t, "5.15.0-204-generic")
+	if short, detail := ttShortVersion(); short != "" || detail != "" {
 		t.Fatalf("short=%q detail=%q, want 빈 값", short, detail)
 	}
 }
