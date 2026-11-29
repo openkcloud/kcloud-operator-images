@@ -4,7 +4,14 @@
 # 상세: 모델 판별 → APT 소스 등록 → 드라이버 패키지 설치 → 모듈 로드 → 장치 검증 → 헬스
 #       모니터링 루프. 사전 컴파일 모듈이 동봉돼 있으면 버전 결합을 fail-closed 로 확인한 뒤
 #       그걸로 DKMS 빌드를 대체한다.
-# 생성일: 2026-09-09 | 수정일: 2026-11-04
+# 종료 상태(operator 가 install Job(RUN_MODE=job)의 종료 코드로 읽는다):
+#       0  설치·검증 성공(passthrough 보류, 이미 설치돼 설치를 건너뛴 경우 포함)
+#       1  그 밖의 실패(다시 시도하면 달라질 수 있다) — dpkg/apt 잠금 대기 초과, 서명 키 받기 실패, 인증 Secret 없음,
+#          apt-get update·설치 실패, DKMS 빌드·모듈 로드·장치 검증 실패, 다운그레이드·버전 결합 거부
+#       4  EXIT_VERSION_UNAVAILABLE — apt-get update 가 성공했는데 저장소에 요청한 드라이버 버전(DRIVER_VERSION)이 없다.
+#          다시 시도해도 같아 operator 가 재시도하지 않는다. 4 는 check_driver_version_available 만 낸다 — 호스트 명령이 4 로
+#          끝나도(wget 의 네트워크 실패 등) 호출부가 1 로 끝낸다.
+# 생성일: 2026-09-09 | 수정일: 2026-11-29
 # ============================================================
 set -euo pipefail
 
@@ -20,7 +27,16 @@ MARKER_DIR="${MARKER_DIR:-/var/lib/kcloud-operator}"
 # RUN_MODE: daemonset(기본)=상주 healthcheck 루프, job=설치 후 exit 0.
 RUN_MODE="${RUN_MODE:-daemonset}"
 
+# 저장소에 요청한 드라이버 버전이 없을 때의 종료 코드. operator 의 driverjob.ExitCodeVersionUnavailable 과 같은 값이다
+#   (kcloud-operator internal/driverjob/preflightjob.go). 값을 바꾸면 두 곳을 함께 바꾼다.
+EXIT_VERSION_UNAVAILABLE=4
+
 # ----- helpers -----
+# 호스트에서 패키지를 설치·설정하는 apt-get·dpkg 명령은 환경에 NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l 를 둔다(DEBIAN_FRONTEND 옆).
+#   Ubuntu 24.04 는 apt 설치가 끝난 뒤 needrestart 가 containerd·ssh·systemd-networkd 등 호스트 서비스를 재시작하고, 그동안 설치기의
+#   다음 네트워크 호출이 실패할 수 있다. apt 의 DPkg::Post-Invoke 훅(apt-pinvoke)은 NEEDRESTART_SUSPEND 가 비어 있지 않으면 needrestart 를
+#   실행하지 않고, 실행되더라도 NEEDRESTART_MODE=l 이면 재시작 대상을 나열만 한다. 억제는 재시작 판정을 미룰 뿐이다 — 억제된 실행은 훅이
+#   /run/needrestart/unpacked 표식을 지우지 않으므로, 억제 없이 도는 다음 apt 실행(unattended-upgrades·관리자)이 재시작을 판정한다(재부팅하면 표식이 사라진다).
 ns() { nsenter --target 1 --mount --uts --ipc --net --pid -- bash -lc "$*"; }
 
 # ----- 사전 컴파일(prebuilt) 모듈 -----
@@ -96,17 +112,6 @@ furiosa_prebuilt_version_ok() {
   return 0
 }
 
-# 시험 전용 진입점: 함수 정의만 필요할 때 여기서 멈춘다(아래 marker-migrate source·main 미실행).
-if [ "${ENTRYPOINT_LIB_ONLY:-0}" = "1" ]; then
-  return 0 2>/dev/null || exit 0
-fi
-
-# 마커 디렉터리 개명 이관(npu-operator → kcloud-operator). 1회 수행되고 멱등이다.
-# 아래 어떤 MARKER_DIR 사용보다 먼저 와야 한다.
-# shellcheck source=/dev/null
-. /usr/local/bin/marker-migrate.sh
-migrate_marker_dir "${MARKER_DIR}"
-
 require_host_ns() {
   if ! [ -e /proc/1/ns/mnt ]; then
     echo "[ERR] Need --pid=host & privileged to nsenter host" >&2
@@ -119,8 +124,14 @@ require_host_ns() {
 #   PCI_DEVICE_ID/PKG: Furiosa(0x1ed2) 장치 id·드라이버 패키지명(dpkg/apt/dkms 공통).
 #   EXTRA_PKGS/OPTIONAL_PKGS: 필수/실패해도 계속 가는 선택 패키지. HOLD_PKGS: 자동
 #   업그레이드 방지용 apt-mark hold 집합. MODULES: modprobe 순서(마지막이 헬스 판정 모듈).
-#   HEALTH_DEV(ns 안 장치 검사)·APT_LIST_NAME/APT_AUTH(sources.list.d 파일명과 인증: secret/anon).
+#   HEALTH_DEV(ns 안 장치 검사)·APT_LIST_NAME/APT_AUTH(sources.list.d 파일명과 저장소·인증: secret/gar/anon).
+#   FURIOSA_APT_REPO(기본 archive)는 Warboy 저장소를 고른다 — archive 는 archive.furiosa.ai(/secrets 인증 필수), gar 는 Google
+#   Artifact Registry 의 warboy-<codename>(익명). RNGD 는 값과 무관하게 GAR 다. 받지 않는 값은 호스트 작업 전에 끝낸다.
 select_model() {
+  case "${FURIOSA_APT_REPO:-archive}" in
+    archive|gar) ;;
+    *) echo "[ERR] FURIOSA_APT_REPO=${FURIOSA_APT_REPO} 은 받지 않는다(archive|gar)" >&2; exit 1 ;;
+  esac
   case "$1" in
     warboy)
       PCI_DEVICE_ID="0x0000"
@@ -132,6 +143,7 @@ select_model() {
       HEALTH_DEV='ls /dev/npu* >/dev/null 2>&1'
       APT_LIST_NAME="furiosa.list"
       APT_AUTH="secret"
+      [[ "${FURIOSA_APT_REPO:-archive}" != "gar" ]] || APT_AUTH="gar"
       ;;
     rngd)
       PCI_DEVICE_ID="0x0001"
@@ -250,25 +262,27 @@ print_dkms_logs_if_any() {
   fi
 }
 
-# 호스트에서 apt 락 대기 & 정리
+# apt_lock_wait_and_fix: 호스트 dpkg/apt 잠금이 풀릴 때까지 10초 간격으로 최대 30회(300초) 기다린 뒤 끝나지 않은 패키지 설정을
+#   마무리한다(dpkg --configure -a). 잠금 파일은 지우지 않고 apt 작업(apt-daily 등)을 멈추거나 죽이지 않는다 — 도는 apt 와
+#   dpkg 상태를 함께 쓰면 깨진다. 시간이 넘으면 잠금을 잡은 프로세스를 사유로 stderr 에 남기고 1.
 apt_lock_wait_and_fix() {
   ns '
-    set -e
+    locks="/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock"
     for i in $(seq 1 30); do
-      if fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
-        echo "[INFO] apt busy, wait 10s ($i/30)"
-        sleep 10
-      else
-        break
+      if ! fuser $locks >/dev/null 2>&1; then
+        NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l dpkg --configure -a || true
+        exit 0
       fi
+      echo "[INFO] apt busy, wait 10s ($i/30)"
+      sleep 10
     done
-    if fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
-      systemctl stop apt-daily.service apt-daily-upgrade.service || true
-      systemctl kill --kill-who=all apt apt-get || true
-      sleep 3
-    fi
-    rm -f /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend || true
-    dpkg --configure -a || true
+    held=""
+    for l in $locks; do
+      p="$(fuser "$l" 2>/dev/null | xargs)"
+      [ -z "$p" ] || held="${held}${held:+; }$l: $(ps -o pid=,comm= -p "${p// /,}" 2>/dev/null | xargs)"
+    done
+    echo "[ERR] dpkg/apt 잠금이 300초 넘게 풀리지 않았다(잡은 프로세스: ${held:-확인 불가}) — 잠금 파일은 지우지 않는다, 그 작업이 끝난 뒤 다시 시도한다" >&2
+    exit 1
   '
 }
 
@@ -280,9 +294,29 @@ detect_codename() {
   echo "${codename}"
 }
 
-# APT 저장소 등록. 모델마다 저장소와 인증 방식이 다르다.
-#   warboy: archive.furiosa.ai (restricted, /secrets 의 auth.conf 필수)
-#   rngd  : Google Artifact Registry (anonymous)
+# fetch_gar_key <tmpdir>: Google Artifact Registry apt 서명 키를 컨테이너에서 받아 <tmpdir>/furiosa-cloud.google.gpg 로 만든다.
+#   실패하면 종료한다. RNGD 와 Warboy(gar) 저장소가 같은 키를 쓴다.
+fetch_gar_key() {
+  echo "[INFO] Fetching APT key (container side)..."
+  if ! curl -fsSL "https://packages.cloud.google.com/apt/doc/apt-key.gpg" \
+       | gpg --dearmor > "$1/furiosa-cloud.google.gpg" 2>/dev/null; then
+    echo "[ERR] APT GPG 키 fetch 실패"; exit 1
+  fi
+}
+
+# fetch_archive_key <tmpdir>: archive.furiosa.ai 서명 키를 컨테이너에서 받아 <tmpdir>/furiosa-apt-key.gpg 로 만든다. 실패하면 1 로
+#   종료한다 — 파이프라인 상태를 그대로 두면 wget 의 네트워크 실패(종료 4)가 종료 코드가 돼 EXIT_VERSION_UNAVAILABLE 로 오인된다.
+fetch_archive_key() {
+  echo "[INFO] Fetching Furiosa public key (container side)..."
+  if ! wget -qO- https://archive.furiosa.ai/furiosa-apt-key.gpg | gpg --dearmor > "$1/furiosa-apt-key.gpg"; then
+    echo "[ERR] Furiosa 공개 키 fetch 실패"; exit 1
+  fi
+}
+
+# APT 저장소 등록. 모델(과 Warboy 는 FURIOSA_APT_REPO)마다 저장소와 인증 방식이 다르다.
+#   secret: Warboy archive.furiosa.ai (restricted, /secrets 의 auth.conf 필수)
+#   gar   : Warboy Google Artifact Registry warboy-<codename> (anonymous, signed-by 키링 — Secret 불필요)
+#   anon  : RNGD Google Artifact Registry <codename> (anonymous)
 setup_apt_source() {
   local tmpdir="$1" codename
   codename="$(detect_codename)"
@@ -295,8 +329,7 @@ setup_apt_source() {
       if [[ -f /secrets/furiosa-apt-key.gpg ]]; then
         cp /secrets/furiosa-apt-key.gpg "${tmpdir}/furiosa-apt-key.gpg"
       else
-        echo "[INFO] Fetching Furiosa public key (container side)..."
-        wget -qO- https://archive.furiosa.ai/furiosa-apt-key.gpg | gpg --dearmor > "${tmpdir}/furiosa-apt-key.gpg"
+        fetch_archive_key "${tmpdir}"
       fi
       ns 'cat >/etc/apt/keyrings/furiosa-apt-key.gpg' < "${tmpdir}/furiosa-apt-key.gpg"
       ns 'cat >/etc/apt/auth.conf.d/furiosa.conf' < /secrets/furiosa.conf
@@ -308,19 +341,76 @@ setup_apt_source() {
         ns "cat >/etc/apt/sources.list.d/${APT_LIST_NAME}" < "${tmpdir}/${APT_LIST_NAME}"
       fi
       ;;
+    gar)
+      ns 'mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d'
+      fetch_gar_key "${tmpdir}"
+      ns 'cat >/etc/apt/keyrings/furiosa-cloud.google.gpg' < "${tmpdir}/furiosa-cloud.google.gpg"
+      printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/furiosa-cloud.google.gpg] http://asia-northeast3-apt.pkg.dev/projects/furiosa-ai warboy-%s main\n' "${codename}" > "${tmpdir}/${APT_LIST_NAME}"
+      ns "cat >/etc/apt/sources.list.d/${APT_LIST_NAME}" < "${tmpdir}/${APT_LIST_NAME}"
+      ;;
     anon)
       ns 'mkdir -p /etc/apt/trusted.gpg.d /etc/apt/sources.list.d'
-      echo "[INFO] Fetching APT key (container side)..."
-      if ! curl -fsSL "https://packages.cloud.google.com/apt/doc/apt-key.gpg" \
-           | gpg --dearmor > "${tmpdir}/furiosa-cloud.google.gpg" 2>/dev/null; then
-        echo "[ERR] APT GPG 키 fetch 실패"; exit 1
-      fi
+      fetch_gar_key "${tmpdir}"
       ns 'cat >/etc/apt/trusted.gpg.d/furiosa-cloud.google.gpg' < "${tmpdir}/furiosa-cloud.google.gpg"
       printf 'deb [arch=amd64] http://asia-northeast3-apt.pkg.dev/projects/furiosa-ai %s main\n' "${codename}" > "${tmpdir}/${APT_LIST_NAME}"
       ns "cat >/etc/apt/sources.list.d/${APT_LIST_NAME}" < "${tmpdir}/${APT_LIST_NAME}"
       ;;
   esac
 }
+
+# check_driver_version_available: apt-get update 가 성공한 뒤 부른다. 정책 버전(DRIVER_VERSION)이 apt 의 이 패키지 버전 목록
+#   (apt-cache madison — 설정된 저장소가 내는 버전만 나온다)에 있는지 보고, 다른 버전은 있는데 그 버전만 없으면 다시 시도해도 같으므로
+#   사유를 종료 메시지(TERMINATION_LOG)와 stderr 에 남기고 EXIT_VERSION_UNAVAILABLE 로 끝낸다. 버전 지정이 없거나 목록에 이 패키지가
+#   전혀 없으면(색인을 못 읽은 경우와 구분되지 않는다) 판정하지 않고 돌아간다 — 설치 단계의 apt 가 실패(1)로 처리한다.
+#   apt-get update 는 저장소 하나가 일시적으로 안 받아져도 0 으로 끝나고 옛 목록을 남기므로, 없다고 판정하기 전에 오류 모드를 엄격히
+#   한 update 를 한 번 더 해 모든 목록이 갱신됐는지 확인하고 목록을 다시 본다. 그 update 가 실패하거나 출력에 받기 실패가 있으면 판정하지 않고 사유를
+#   종료 메시지와 stderr 에 남긴 뒤 1 로 끝낸다(operator 는 install Job 의 사유를 로그가 아니라 종료 메시지에서 읽는다) — 오류 모드 옵션
+#   (APT::Update::Error-Mode, apt 2.1.16 부터)을 모르는 apt(Ubuntu 20.04 의 2.0.x)는 옵션을 무시하고 받기 실패에도 0 으로 끝나므로, LC_ALL=C 출력의
+#   받기 실패 문구(NVIDIA 설치기 apt_update 와 같은 식)도 실패로 본다.
+check_driver_version_available() {
+  [[ -n "${DRIVER_VERSION:-}" ]] || return 0
+  local pass out ver avail n msg repo fix upd
+  for pass in 1 2; do
+    avail=""; n=0
+    out="$(ns "apt-cache madison ${PKG}" 2>/dev/null || true)"
+    while IFS='|' read -r _ ver _; do
+      ver="${ver//[[:space:]]/}"
+      [[ -n "${ver}" ]] || continue
+      if [[ "${ver}" == "${DRIVER_VERSION}" ]]; then return 0; fi
+      n=$((n + 1))
+      if [[ "${n}" -le 10 ]]; then avail="${avail:+${avail}, }${ver}"; fi
+    done <<<"${out}"
+    if [[ "${n}" -eq 0 ]]; then return 0; fi
+    if [[ "${pass}" -eq 1 ]]; then
+      if ! upd="$(ns 'LC_ALL=C apt-get -o APT::Update::Error-Mode=any update' 2>&1)" \
+         || grep -qE '^(Err:|[WE]: Failed to fetch|[WE]: Some index files failed to download)' <<<"${upd}"; then
+        msg="저장소 목록을 모두 갱신하지 못해(일시적 네트워크 실패 등) ${PKG} ${DRIVER_VERSION} 버전의 유무를 판정하지 못한다"
+        echo "[ERR] ${msg}" >&2
+        printf '%s' "${msg}" 2>/dev/null > "${TERMINATION_LOG:-/dev/termination-log}" || true
+        exit 1
+      fi
+    fi
+  done
+  if [[ "${n}" -gt 10 ]]; then avail="${avail}, ..."; fi
+  # 저장소 설정을 버전 목록 옆에 적는다 — Warboy 는 FURIOSA_APT_REPO(archive|gar)마다 버전이 다르고, RNGD(APT_AUTH=anon)는 그 값과 무관하게 GAR 다.
+  repo="FURIOSA_APT_REPO=${FURIOSA_APT_REPO:-archive}"; fix="정책의 드라이버 버전을 저장소에 있는 버전으로 바꾸거나 FURIOSA_APT_REPO(archive|gar)를 바꾼다"
+  if [[ "${APT_AUTH:-}" == anon ]]; then repo="RNGD 는 GAR"; fix="정책의 드라이버 버전을 저장소에 있는 버전으로 바꾼다"; fi
+  msg="저장소(${repo})에 ${PKG} ${DRIVER_VERSION} 버전이 없다(저장소의 버전: ${avail}) — ${fix}"
+  echo "[ERR] apt-get update 는 성공했지만 ${msg}" >&2
+  printf '%s' "${msg}" 2>/dev/null > "${TERMINATION_LOG:-/dev/termination-log}" || true
+  exit "${EXIT_VERSION_UNAVAILABLE}"
+}
+
+# 시험 전용 진입점: 함수 정의만 필요할 때 여기서 멈춘다(아래 marker-migrate source·main 미실행). 함수는 모두 이 위에 둔다.
+if [ "${ENTRYPOINT_LIB_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+# 마커 디렉터리 개명 이관(npu-operator → kcloud-operator). 1회 수행되고 멱등이다.
+# 아래 어떤 MARKER_DIR 사용보다 먼저 와야 한다.
+# shellcheck source=/dev/null
+. /usr/local/bin/marker-migrate.sh
+migrate_marker_dir "${MARKER_DIR}"
 
 # ----- main -----
 require_host_ns
@@ -384,7 +474,7 @@ ACTION="$(decide_install_action "${EXISTING_VER}" "${EXISTING_STATE}" "${DRIVER_
 # 보고하지 못해 operator 의 업그레이드 검증이 영원히 실패한다.
 if [[ "${ACTION}" == "repair" ]]; then
   echo "[WARN] ${PKG} ${EXISTING_VER} 이 dpkg 상태 '${EXISTING_STATE}' 로 남아 있다 — 설정 마무리 시도"
-  apt_lock_wait_and_fix
+  apt_lock_wait_and_fix || { echo "[ERR] apt/dpkg 잠금 대기 실패 — 설정 마무리를 하지 못했다" >&2; exit 1; }
   EXISTING_VER=$(pkg_version)
   EXISTING_STATE=$(pkg_state)
   if [[ "${EXISTING_STATE}" == "installed" ]]; then
@@ -435,10 +525,11 @@ if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   setup_apt_source "${TMPDIR}"
 
   echo "[INFO] Waiting for APT locks & pre-fix..."
-  apt_lock_wait_and_fix
+  apt_lock_wait_and_fix || { echo "[ERR] apt/dpkg 잠금 대기 실패 — 설치하지 않는다" >&2; exit 1; }
 
   echo "[INFO] Installing ${PKG} on host..."
-  ns 'apt-get update'
+  ns 'apt-get update' || { echo "[ERR] apt-get update 실패 — 저장소 접근·인증을 확인한다" >&2; exit 1; }
+  check_driver_version_available
 
   # 커널 빌드 의존을 드라이버보다 먼저 깐다. 드라이버 postinst 의 DKMS 빌드가 헤더를 요구한다.
   # 단, 이 variant·커널용 prebuilt .ko 가 동봉돼 있으면 헤더를 깔지 않는다. 헤더가 없는 호스트는
@@ -448,8 +539,16 @@ if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
     echo "[INFO] prebuilt .ko 동봉(${MODEL}/${KVER}) — 커널 빌드 의존(헤더) 설치 생략(DKMS 빌드 차단)"
   else
     echo "[INFO] 호스트 커널 빌드 의존 패키지 설치 (kernel=${KVER})..."
-    ns "DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential linux-modules-extra-${KVER} linux-headers-${KVER}" \
-      || echo "[WARN] 커널 빌드 의존 설치 실패 — pre-built .ko 인 경우 무시 가능"
+    # 컴파일러(build-essential)와 이 커널의 헤더는 필수, linux-modules-extra 는 선택이라 따로 설치한다. 한 번에 설치하면 modules-extra
+    # 패키지가 없는 커널(noble 7.0)에서 apt 가 전체를 거부해 헤더도 깔리지 않고, 드라이버 postinst 의 DKMS 빌드가 건너뛰어진다.
+    # 필수 설치가 실패해도 이 커널의 빌드 디렉터리가 이미 있으면 계속한다(gcc·make 가 없으면 DKMS 빌드가 그 사유로 실패한다).
+    ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y build-essential linux-headers-${KVER}" || {
+      ns "[ -d /lib/modules/${KVER}/build ]" \
+        || { echo "[ERR] linux-headers-${KVER} 설치에 실패했고 호스트에 /lib/modules/${KVER}/build 도 없다 — DKMS 로 빌드할 수 없다" >&2; exit 1; }
+      echo "[WARN] build-essential·linux-headers-${KVER} 설치 실패 — 호스트에 이 커널의 빌드 디렉터리가 있어 계속한다"
+    }
+    ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y linux-modules-extra-${KVER}" \
+      || echo "[WARN] linux-modules-extra-${KVER} 설치 실패 — 이 커널용 패키지가 저장소에 없을 수 있다, 건너뛴다"
   fi
 
   # DKMS 빌드 전: 이전 실패한 빌드가 남긴 crash report 삭제.
@@ -459,13 +558,15 @@ if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   if [ -n "${DRIVER_VERSION:-}" ]; then
     echo "[INFO] 지정 버전 설치: ${PKG}=${DRIVER_VERSION}"
     ns "apt-mark unhold ${HOLD_PKGS} 2>/dev/null || true"
-    ns "DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades ${PKG}=${DRIVER_VERSION} ${EXTRA_PKGS}"
+    ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y --allow-downgrades ${PKG}=${DRIVER_VERSION} ${EXTRA_PKGS}" \
+      || { echo "[ERR] ${PKG}=${DRIVER_VERSION} 설치 실패" >&2; exit 1; }
   else
-    ns "DEBIAN_FRONTEND=noninteractive apt-get install -y ${PKG} ${EXTRA_PKGS}"
+    ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y ${PKG} ${EXTRA_PKGS}" \
+      || { echo "[ERR] ${PKG} 설치 실패" >&2; exit 1; }
   fi
 
   if [ -n "${OPTIONAL_PKGS}" ]; then
-    ns "DEBIAN_FRONTEND=noninteractive apt-get install -y ${OPTIONAL_PKGS} || true"
+    ns "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get install -y ${OPTIONAL_PKGS} || true"
   fi
 
   if ! ns "dpkg -s ${PKG} >/dev/null 2>&1"; then
@@ -514,8 +615,11 @@ if [[ "${PREBUILT_DONE}" -eq 0 ]]; then
     if [ -z "${DKMS_STATUS}" ]; then
       echo "[INFO] DKMS 등록 없음 — pre-built .ko 가정, skip"
     else
-      echo "[INFO] Running dkms autoinstall for kernel ${KVER}..."
-      ns "dkms autoinstall -k ${KVER}" || {
+      # 이 드라이버 모듈만 빌드한다 — dkms autoinstall 은 노드의 모든 DKMS 모듈(다른 벤더 포함)을 빌드한다. 벤더 패키지
+      # postinst 가 dpkg 버전(예: 1.9.9-3)으로 DKMS 에 등록하므로 설치된 패키지 버전을 쓴다.
+      DKMS_VER="$(pkg_version)"
+      echo "[INFO] Running dkms install -m ${PKG} -v ${DKMS_VER} -k ${KVER}..."
+      ns "dkms install -m ${PKG} -v ${DKMS_VER} -k ${KVER}" || {
         echo "[ERR] DKMS 빌드 실패"
         print_dkms_logs_if_any "${KVER}"
         exit 1

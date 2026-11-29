@@ -2,7 +2,7 @@
 # Dockerfile: Furiosa NPU(Warboy·RNGD 공용) 드라이버 설치 컨테이너 — furiosa-driver-ds
 # 상세: entrypoint.sh 가 모델에 맞는 드라이버 패키지를 호스트에 설치하고 커널 모듈을 로드한다.
 #       드라이버 패키지는 이미지에 담지 않고 런타임에 APT 저장소에서 받는다.
-# 생성일: 2026-09-09 | 수정일: 2026-10-11
+# 생성일: 2026-09-09 | 수정일: 2026-11-29
 # ============================================================
 FROM ubuntu:22.04
 
@@ -11,6 +11,11 @@ FROM ubuntu:22.04
 ARG BUILD_VARIANT="v0"
 
 ENV DEBIAN_FRONTEND=noninteractive
+
+# 실행 시 env — install Job 이 넘기며 이미지에는 기본값을 두지 않는다(entrypoint.sh 가 기본값을 정한다).
+#   FURIOSA_APT_REPO : archive(기본, Warboy 를 archive.furiosa.ai 에서 받는다 — /secrets/furiosa.conf 필수) | gar(Warboy 를
+#                      Google Artifact Registry 의 warboy-<codename>(focal·jammy)에서 익명으로 받는다, Secret 불필요).
+#                      RNGD 는 값과 무관하게 GAR 를 쓴다. operator 는 정확히 소문자 gar 일 때만 인증 Secret 없이 진행한다.
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget gnupg iproute2 \

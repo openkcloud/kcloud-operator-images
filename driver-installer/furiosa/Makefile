@@ -2,7 +2,7 @@
 # Makefile: Furiosa NPU(Warboy·RNGD 공용) 드라이버 컨테이너 빌드/배포 자동화
 # 상세: furiosa-driver-ds 이미지를 빌드한다(런타임 DKMS 설치, 태그 vN). build-precompiled 는
 #       지정 커널의 드라이버 모듈을 빌드 시 컴파일해 함께 굽는다.
-# 생성일: 2026-09-23
+# 생성일: 2026-09-23 | 수정일: 2026-11-29
 # ============================================================
 
 REGISTRY      ?= ghcr.io/openkcloud
@@ -14,7 +14,7 @@ BUILD_VARIANT ?= v1
 IMAGE_TAG     ?= $(BUILD_VARIANT)
 IMG           ?= $(REGISTRY)/$(REPO):$(IMAGE_TAG)
 
-.PHONY: all build push build-precompiled help
+.PHONY: all build push build-precompiled test help
 
 all: build
 
@@ -40,6 +40,16 @@ build-precompiled:
 	  --build-arg PREBUILD_PKG_VERSION=$(PKG_VERSION) \
 	  --label org.kcloud.prebuild-kernel=$(KERNEL) \
 	  -t $(REGISTRY)/$(REPO):$(PKG_VERSION)-$(VARIANT)-k$(KERNEL)-v1 .
+
+## test: 이 디렉터리의 *_test.sh 를 모두 돌린다(하나라도 실패하면 실패)
+test:
+	@fail=0; \
+	for t in *_test.sh; do \
+	  echo "=== $$t ==="; \
+	  bash "$$t" || { echo "FAILED: $$t"; fail=1; }; \
+	done; \
+	if [ "$$fail" -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi; \
+	echo "ALL TESTS OK"
 
 ## help: 타겟 목록
 help:
