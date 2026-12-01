@@ -4,7 +4,7 @@
 # 상세: Host namespace(nsenter)에서 GPU 드라이버를 설치하고, MANAGE_CONTAINER_TOOLKIT=true 일
 #       때만 nvidia-ctk·containerd/docker 런타임도 구성한다. 사전 컴파일 모듈이 동봉돼 있으면
 #       정합성을 fail-closed 로 확인한 뒤 DKMS 대신 그 모듈을 host 에 설치한다.
-# 생성일: 2026-04-17 | 수정일: 2026-11-29
+# 생성일: 2026-04-17 | 수정일: 2026-12-01
 # ============================================================
 set -Eeuo pipefail
 [[ "${DEBUG:-0}" == "1" ]] && set -x
@@ -833,7 +833,7 @@ install_driver_pkg_on_host() {
   # 고정 목록 셋(과 설치된 형제)만 =버전으로 적으면 새 노드에서 나머지 의존이 저장소 최신으로 풀려 apt 가 거부한다.
   # 고정 파일이 그 의존까지 같은 버전으로 묶는다. 고정하지 않으면(계열만 지정한 정책·정책 계열이 아닌 후보) 남은 파일을 지운다. 진단(diagnose_hold_conflict)도 이 파일을 본다.
   # 바꾸기 전 내용은 apt 설치가 실패하면 되돌리려고 둔다 — 새 버전의 고정이 남으면 노드 apt(dist-upgrade 등)가 깔린 세트를 그 버전으로 옮긴다.
-  local old_pin rc foreign
+  local old_pin rc foreign left
   old_pin="$(ns "cat '${NVIDIA_PIN_FILE}' 2>/dev/null" || true)"
   if ! apply_driver_pin "${DRIVER_PKG_PINNED}"; then
     log_error "apt 고정 파일(${NVIDIA_PIN_FILE}) 갱신 실패 — 설치하지 않는다"
@@ -845,7 +845,13 @@ install_driver_pkg_on_host() {
   # 패키지면 설치하지 않는다(pinned_install_foreign_dkms). 설치 뒤에는 DKMS·modprobe 전에 버전을 대조한다. CUDA 저장소 설치(고정 패키지 또는 고정
   # 파일)는 메타패키지를 이름만으로 설치하므로 메타패키지 버전을, 두 저장소 모두 모듈 소스 패키지(전환용 패키지 판별)를 본다.
   if [[ -n "${DRIVER_PKG_CUDA_PIN}" ]] && ! ns "${HOST_PKG_ENV} apt-get install -y --allow-downgrades ${DRIVER_PKG_CUDA_PIN}"; then
-    INSTALL_FAIL_MSG="CUDA 저장소 고정 패키지 ${DRIVER_PKG_CUDA_PIN} 설치 실패 — 정책 버전 ${want} 이 CUDA 저장소에 있는지 확인한다(apt-cache policy ${DRIVER_PKG_CUDA_PIN})"
+    # 설정이 끝나지 않은 NVIDIA 패키지가 남아 있으면(설치 앞 정리를 건너뛰었다) apt 가 이 설치에서도 그 설정을 다시 시도한다 — 저장소 확인 대신 그 패키지를 알린다.
+    left="$(nvidia_unconfigured_pkgs | paste -sd' ' -)"
+    if [[ -n "${left}" ]]; then
+      INSTALL_FAIL_MSG="CUDA 저장소 고정 패키지 ${DRIVER_PKG_CUDA_PIN} 설치 실패 — 설정이 끝나지 않은 NVIDIA 패키지(${left})가 남아 있어 apt 가 설치할 때마다 그 설정을 다시 시도한다. install Job 로그에서 그 패키지를 정리하지 않은 사유를 확인한다(dpkg --audit)"
+    else
+      INSTALL_FAIL_MSG="CUDA 저장소 고정 패키지 ${DRIVER_PKG_CUDA_PIN} 설치 실패 — 정책 버전 ${want} 이 CUDA 저장소에 있는지 확인한다(apt-cache policy ${DRIVER_PKG_CUDA_PIN})"
+    fi
     log_error "${INSTALL_FAIL_MSG}"
     rc=2
   elif [[ -n "${DRIVER_PKG_PINNED}${DRIVER_PKG_CUDA_PIN}" ]] && foreign="$(pinned_install_foreign_dkms "${want%%.*}")"; then
@@ -1144,6 +1150,114 @@ run_preflight() {
   log_warn "${msg}"; write_termination_message "${msg}"
   rm -f "${sim}" "${pin}"
   return 1
+}
+
+# 기존 메이저 purge 가 남기는 libnvidia-egl-* 자동 설치 패키지를 고른다. 이름에 버전이 없어 메이저 grep 에 걸리지 않고, 남으면
+#   새 메이저의 libnvidia-gl 과 Breaks 로 충돌해 고정 버전 설치가 실패한다. hold 된 패키지는 뺀다. 일반 autoremove 는 무관한 패키지까지 지울 수 있어 쓰지 않는다.
+egl_leftover_pkgs() {
+  ns "comm -23 <(apt-mark showauto 2>/dev/null | grep '^libnvidia-egl-' | sort -u) <(apt-mark showhold 2>/dev/null | sort -u)" || true
+}
+
+# 대상이 없으면 아무 것도 하지 않고, purge 가 실패해도 설치를 중단하지 않는다. purge 는 선별한 패키지에 의존하는 설치된 패키지도 함께 지운다(595.91 이상의
+#   libnvidia-gl 은 libnvidia-egl-* 에 의존해 libnvidia-gl·nvidia-driver 까지 제거된다) — 먼저 모의 실행(-s)해 제거 대상이 선별한 이름뿐일 때만 실행한다.
+#   모의 실행은 purge 대상을 Purg 줄로 낸다(remove 는 Remv 줄이라 둘 다 본다). 모의 실행이 실패하거나 선별 밖 패키지가 있으면 purge 를 건너뛰고 설치를 계속한다.
+purge_egl_leftovers() {
+  local pkgs sim extra
+  pkgs="$(egl_leftover_pkgs | paste -sd' ' -)"
+  [[ -n "${pkgs}" ]] || return 0
+  if ! sim="$(ns "LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s -y purge ${pkgs}")"; then
+    log_warn "libnvidia-egl 잔여 패키지 purge 의 모의 실행 실패(${pkgs}) — purge 를 건너뛰고 설치를 계속한다"
+    return 0
+  fi
+  extra="$(awk -v keep=" ${pkgs} " '$1 ~ /^(Remv|Purg)$/ && index(keep, " " $2 " ") == 0 { printf "%s ", $2 }' <<< "${sim}")"
+  if [[ -n "${extra}" ]]; then
+    log_warn "libnvidia-egl 잔여 패키지 purge 가 선별 밖 패키지(${extra% })도 제거하므로 건너뛰고 설치를 계속한다"
+    return 0
+  fi
+  log_info "Purging leftover libnvidia-egl packages: ${pkgs}"
+  ns "${HOST_PKG_ENV} apt-get purge -y ${pkgs}" || log_warn "libnvidia-egl 잔여 패키지 purge 실패(${pkgs}) — 설치를 계속한다"
+}
+
+# nvidia_unconfigured_pkgs [<상태>]: 이름에 nvidia 가 든 패키지(기존 메이저 purge 와 같은 이름 범위) 가운데 설정이 끝나지 않은 것을 "<패키지>=<dpkg 버전>"
+#   으로 한 줄에 하나 낸다. 설정 미완료는 db:Status-Abbrev 둘째 글자 U(unpacked)·F(half-configured)다 — dpkg --configure -a 와 그 뒤의 apt 실행이 매번 그
+#   설정(nvidia-dkms 는 DKMS 빌드)을 다시 시도한다. <상태>(아래 dpkg-query 출력과 같은 형식)를 주면 다시 조회하지 않고 그 안에서 고른다. 조회가 실패하면
+#   빈 출력. 늘 0.
+nvidia_unconfigured_pkgs() {
+  local st="${1-}"
+  [[ $# -gt 0 ]] || st="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package} \${Version}\n' 2>/dev/null")" || true
+  awk 'index(tolower($2), "nvidia") && substr($1, 2, 1) ~ /^[UF]$/ { print $2 "=" $3 }' <<< "${st}"
+}
+
+# purge_unconfigured_nvidia_pkgs: 설정이 끝나지 않은 NVIDIA 드라이버 패키지(nvidia_unconfigured_pkgs 가운데 업스트림 계열이 세 자리 이상인 버전)가 정책
+#   DRIVER_VERSION 과 다른 버전이면 그 dpkg 버전의 NVIDIA 패키지 묶음을 purge 하고 DKMS 의 nvidia/<업스트림 버전> 을 지운다. 빌드에 실패한 업그레이드가 남긴
+#   패키지는 dpkg --configure -a 와 이후 apt 실행마다 같은 빌드를 다시 시도해 실패하므로(롤백 설치도 막힌다) 실행부가 첫 dpkg·apt 실행 앞에서 부르고,
+#   dpkg 가 중단 상태면 그 purge 가 실패하므로 dpkg --configure -a 뒤에 한 번 더 부른다.
+#   묶음은 이름에 nvidia 가 들고 dpkg 버전 문자열이 같은 설치 패키지 전부(설정이 끝난 것 포함, 설정 파일만 남은 rc 는 뺀다)다 — 590 이상 계열은 이름에
+#   계열 번호가 없어 버전으로 고르고, 버전이 다른 nvidia-container-toolkit·libnvidia-egl-* 는 들지 않는다. 미완료 목록과 묶음은 dpkg 상태를 한 번만 조회해
+#   같은 출력에서 고른다(두 번 조회하면 그 사이 다른 dpkg 실행이 상태를 바꿔 둘이 어긋날 수 있다). 미완료 패키지가 없으면 로그 없이 끝난다.
+#   정리하지 않는 경우(사유 한 줄): 상태 조회 실패, 미완료 목록에 드라이버 핵심 패키지(이름이 nvidia-dkms·nvidia-driver·nvidia-kernel- 로 시작, 버전 고정
+#   패키지 nvidia-driver-pinning-* 는 빼고)가 없음,
+#   미완료 버전이 여럿, VERSION_SOURCE=Host, 미완료 버전·DRIVER_VERSION 을 버전으로 읽을 수 없음, 정책 버전과 같음(계열만 지정한 정책은 같은 계열 — 같은
+#   버전의 빌드 실패는 설치 단계가 설치 실패로 알린다), 로드된 모듈 버전과 같음, 묶음에 hold 된 패키지(hold 는 바꾸지 않는다), 모의 실행(-s) 실패,
+#   모의 실행의 제거 대상 이름이 묶음과 다름(묶음 밖 이름이 있거나 묶음의 이름이 빠짐). 정리하지 않거나 purge·DKMS 삭제가 실패해도 설치를 계속한다.
+purge_unconfigured_nvidia_pkgs() {
+  local st lines left ver up want="${DRIVER_VERSION:-}" full loaded pkgs held sim extra miss
+  if ! st="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package} \${Version}\n' 2>/dev/null")"; then
+    log_warn "NVIDIA 패키지 상태 조회 실패 — 설정이 끝나지 않은 패키지를 정리하지 않고 설치를 계속한다"; return 0
+  fi
+  lines="$(nvidia_unconfigured_pkgs "${st}" | awk -F= '$2 ~ /^([0-9]+:)?[0-9][0-9][0-9]+\./')"
+  [[ -n "${lines}" ]] || return 0
+  left="$(paste -sd' ' - <<< "${lines}")"
+  # 드라이버 버전을 따르지 않는 패키지(Ubuntu 저장소 nvidia-settings 510.47.03 등)만 미완료이면 그 버전은 드라이버 묶음이 아니다. 버전 고정 패키지는
+  # 빌드하지 않으므로 그것만 미완료인 것은 빌드 실패가 아니다.
+  if ! awk '/^nvidia-(dkms|driver|kernel-)/ && !/^nvidia-driver-pinning-/ { f = 1 } END { exit !f }' <<< "${lines}"; then
+    log_info "설정이 끝나지 않은 NVIDIA 패키지(${left})에 드라이버 핵심 패키지(nvidia-dkms·nvidia-driver·nvidia-kernel-)가 없어 정리하지 않는다"; return 0
+  fi
+  ver="$(awk -F= '{ print $2 }' <<< "${lines}" | sort -u)"
+  if [[ "${ver}" == *$'\n'* ]]; then
+    log_warn "설정이 끝나지 않은 NVIDIA 패키지(${left})의 버전이 여럿이다 — 정리하지 않고 설치를 계속한다"; return 0
+  fi
+  up="$(nvidia_upstream_ver "${ver}")"
+  full="$(nvidia_upstream_ver "${want}")"
+  if [[ "${VERSION_SOURCE:-Policy}" == "Host" ]]; then
+    log_info "설정이 끝나지 않은 NVIDIA 패키지(${left})가 있으나 VERSION_SOURCE=Host 라 정리하지 않는다"; return 0
+  fi
+  if [[ -z "${up}" ]] || [[ -z "${full}" && ! "${want}" =~ ^[0-9]+$ ]]; then
+    log_info "설정이 끝나지 않은 NVIDIA 패키지(${left})가 있으나 정책 DRIVER_VERSION(${want:-unset})과 버전을 비교할 수 없어 정리하지 않는다"; return 0
+  fi
+  if [[ -n "${full}" && "${up}" == "${full}" ]] || [[ -z "${full}" && "${up%%.*}" == "${want}" ]]; then
+    log_info "설정이 끝나지 않은 NVIDIA 패키지(${left})가 정책 ${want} 과 같은 버전이라 정리하지 않는다"; return 0
+  fi
+  loaded="$(ns "cat /proc/driver/nvidia/version 2>/dev/null" | parse_nvrm_version || true)"
+  if [[ "${loaded}" == "${up}" ]]; then
+    log_info "설정이 끝나지 않은 NVIDIA 패키지(${left})가 로드된 모듈(${loaded})과 같은 버전이라 정리하지 않는다"; return 0
+  fi
+  # awk 의 == 는 두 값이 숫자 꼴이면 수로 비교하므로 문자열로 붙여 비교한다. multiarch 로 같은 이름이 둘이면 한 번만 적는다.
+  pkgs="$(awk -v v="${ver}" 'index(tolower($2), "nvidia") && ($3 "") == (v "") && substr($1, 2, 1) !~ /^[nc]$/ && !seen[$2]++ { print $2 }' <<< "${st}" | paste -sd' ' -)"
+  held="$(awk -v v="${ver}" 'index(tolower($2), "nvidia") && ($3 "") == (v "") && substr($1, 2, 1) !~ /^[nc]$/ && substr($1, 1, 1) == "h" { print $2 }' <<< "${st}" | paste -sd' ' -)"
+  # 미완료 패키지가 묶음에 늘 들어 비지 않지만, 빈 목록으로 apt-get purge·dkms remove 를 부르지 않도록 한 번 더 확인한다.
+  [[ -n "${pkgs}" ]] || return 0
+  if [[ -n "${held}" ]]; then
+    log_warn "설정이 끝나지 않은 NVIDIA ${ver} 패키지 묶음에 hold 된 패키지(${held})가 있다 — hold 를 바꾸지 않고 정리하지 않는다"; return 0
+  fi
+  if ! sim="$(ns "LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s -y purge ${pkgs}")"; then
+    log_warn "설정이 끝나지 않은 NVIDIA ${ver} 패키지 묶음 purge 의 모의 실행 실패(${pkgs}) — 정리하지 않고 설치를 계속한다"; return 0
+  fi
+  # 모의 실행의 제거 대상(Purg·Remv 줄) 이름 집합이 묶음과 정확히 같을 때만 purge 한다.
+  extra="$(awk -v keep=" ${pkgs} " '$1 ~ /^(Remv|Purg)$/ && index(keep, " " $2 " ") == 0 { printf "%s ", $2 }' <<< "${sim}")"
+  miss="$(awk -v keep="${pkgs}" '$1 ~ /^(Remv|Purg)$/ { got[$2] = 1 } END { n = split(keep, k, " "); for (i = 1; i <= n; i++) if (!(k[i] in got)) printf "%s ", k[i] }' <<< "${sim}")"
+  if [[ -n "${extra}" ]]; then
+    log_warn "설정이 끝나지 않은 NVIDIA ${ver} 패키지 묶음 purge 가 묶음 밖 패키지(${extra% })도 제거하므로 정리하지 않고 설치를 계속한다"; return 0
+  fi
+  if [[ -n "${miss}" ]]; then
+    log_warn "설정이 끝나지 않은 NVIDIA ${ver} 패키지 묶음 purge 의 모의 실행이 묶음의 패키지(${miss% })를 제거 대상으로 내지 않아 정리하지 않고 설치를 계속한다"; return 0
+  fi
+  log_info "설정이 끝나지 않은 NVIDIA 패키지(${left})가 정책 ${want} 과 다른 버전이라 그 버전의 묶음을 purge 하고 DKMS nvidia/${up} 를 지운다: ${pkgs}"
+  if ns "${HOST_PKG_ENV} apt-get purge -y ${pkgs}"; then
+    ns "dkms remove nvidia/${up} --all 2>/dev/null" || true
+  else
+    log_warn "설정이 끝나지 않은 NVIDIA ${ver} 패키지 묶음 purge 실패(${pkgs}) — 설치를 계속한다"
+  fi
 }
 
 # 함수 정의만 필요할 때(단위 시험)는 여기서 멈춘다 — 아래 실행부(marker 이관·설치·트랩)를 건너뛴다.
@@ -1546,13 +1660,17 @@ fi
 
 # --- PRE-INSTALL CLEANUP ---
 # dpkg/apt 잠금 파일은 지우지 않는다. 잠금이 풀리기를(시간 제한) 기다린 뒤 끝나지 않은 패키지 설정만 마무리한다. 기다림이
-# 시간을 넘으면 잠금을 잡은 프로세스를 사유로 남기고 설치하지 않는다.
+# 시간을 넘으면 잠금을 잡은 프로세스를 사유로 남기고 설치하지 않는다. 마무리 전에 정책과 다른 버전의 설정되지 않은 NVIDIA 패키지 묶음을
+# 정리한다 — 남기면 그 마무리와 이후 apt 실행마다 그 버전의 빌드를 다시 시도해 실패한다. 앞선 설치 컨테이너가 패키지 작업 도중 끝나 dpkg 가 중단
+# 상태면 그 purge 가 실패하므로(dpkg was interrupted — 모의 실행은 이 상태를 보지 않는다) 마무리 뒤에 한 번 더 정리한다. 정리할 것이 없으면 바로 끝난다.
 log_info "Pre-install cleanup: dpkg state, crash reports"
 if ! apt_wait; then
   write_termination_message "${APT_WAIT_MSG:-apt/dpkg 잠금 대기 실패}"
   exit 1
 fi
+purge_unconfigured_nvidia_pkgs
 ns "${HOST_PKG_ENV} dpkg --configure -a 2>/dev/null || true"
+purge_unconfigured_nvidia_pkgs
 ns "rm -f /var/crash/nvidia-kernel-source-*.crash /var/crash/*nvidia*.crash 2>/dev/null || true"
 
 # --- BASE TOOLS ---
@@ -1687,6 +1805,7 @@ if [[ -n "${EXISTING_VER}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && "${EXISTING_
     depmod -a 2>/dev/null || true
     rm -f /var/lib/kcloud-operator/nvidia.ok 2>/dev/null || true
   '"
+  purge_egl_leftovers
 
   # 잔여 패키지 확인
   REMAINING=$(ns "dpkg-query -W -f='\${Status} \${Package}\n' 2>/dev/null | grep '^install' | grep -i nvidia | grep '${OLD_MAJOR}' | wc -l" || echo "0")

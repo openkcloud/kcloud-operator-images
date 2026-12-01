@@ -5,7 +5,7 @@
 #       호출한다. 일치 커널이면 .deb 경로 출력 + exit 0, 없는 커널이면 exit 비0 을 확인한다.
 #       실제 실행 경로인 host-install entrypoint.sh(v16)를 대상으로 한다. 컨테이너 실행 없이
 #       도는 순수 bash 시험이다.
-# 생성일: 2026-09-23 | 수정일: 2026-11-29
+# 생성일: 2026-09-23 | 수정일: 2026-12-01
 # ============================================================
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -177,8 +177,8 @@ fi
 pass "옛 NVRM 3-그룹 정규식이 없다"
 nvrm_calls="$(grep -c '| parse_nvrm_version' "$here/entrypoint.sh" || true)"
 case "$nvrm_calls" in
-  4) pass "네 호출부가 모두 parse_nvrm_version 을 쓴다" ;;
-  *) fail "parse_nvrm_version 호출부 수가 4 가 아님: $nvrm_calls" ;;
+  5) pass "다섯 호출부가 모두 parse_nvrm_version 을 쓴다" ;;
+  *) fail "parse_nvrm_version 호출부 수가 5 가 아님: $nvrm_calls" ;;
 esac
 
 echo "PASS: all cases"

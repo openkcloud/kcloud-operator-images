@@ -5,7 +5,7 @@
 # 상세: apt_wait 의 실제 본문을 가짜 fuser·ps·sleep 으로 로컬에서 돌려 시간 제한·사유(잡은 프로세스)를 보고, 설치 전 정리
 #       블록·목록 갱신·고정 설치가 기다림 실패를 사유와 함께 끝내는지, DKMS 빌드가 autoinstall 이 아닌 nvidia 모듈 하나인지
 #       본다. 가드 뒤 정의 부분은 실제 본문을 sed 로 뽑아 eval 한다. host 접촉 없이 도는 순수 bash 시험이다.
-# 생성일: 2026-11-29
+# 생성일: 2026-11-29 | 수정일: 2026-12-01
 # ============================================================
 # shellcheck disable=SC2034
 # 파일 전체에 적용 — 전역 변수 대입은 source 한 entrypoint.sh 의 함수가 읽는다(이 파일에선 미참조로 보인다).
@@ -87,18 +87,22 @@ BUSY_FILES=/var/lib/dpkg/lock-frontend
 if grep -nE '^[^#]*rm [^#]*(dpkg/lock|lists/lock|archives/lock)' "$ep"; then echo "FAIL case4: 잠금 파일 삭제가 남아 있다"; exit 1; fi
 
 # (5) 설치 전 정리 블록(가드 뒤 실행부): 잠금을 기다리지 못하면 dpkg 설정 마무리 없이 사유를 종료 메시지에 남기고 1 로 끝난다.
-#     기다림이 끝나면 그 뒤에 dpkg --configure -a 를 한다.
+#     기다림이 끝나면 다른 버전의 설정 미완료 NVIDIA 패키지를 정리하고(purge_unconfigured_nvidia_pkgs — unconfigured-purge_test.sh) 그 뒤에 dpkg --configure -a 를 한다.
+#     dpkg 가 중단 상태면 첫 정리의 purge 가 실패하므로 마무리 바로 뒤에 한 번 더 정리한다.
 block="$(sed -n '/^# --- PRE-INSTALL CLEANUP ---$/,/^# --- BASE TOOLS ---$/p' "$ep" | sed '$d')"
 [[ "$block" == *"apt_wait"* ]] || { echo "FAIL case5: 설치 전 정리 블록을 못 뽑았다"; exit 1; }
 reset
 rc=0; ( ns() { echo "$*" >> "$calls"; }; apt_wait() { APT_WAIT_MSG="잠금 사유 X"; echo apt_wait >> "$calls"; return 1; }
+        purge_unconfigured_nvidia_pkgs() { echo purge_unconfigured_nvidia_pkgs >> "$calls"; }
         eval "$block" ) >/dev/null 2>&1 || rc=$?
-[[ "$rc" -eq 1 && "$(cat "$TERMINATION_LOG")" == "잠금 사유 X" ]] && ! grep -q 'dpkg --configure' "$calls" \
+[[ "$rc" -eq 1 && "$(cat "$TERMINATION_LOG")" == "잠금 사유 X" ]] && ! grep -q 'dpkg --configure\|purge_unconfigured' "$calls" \
   || { echo "FAIL case5a: rc=$rc term=$(cat "$TERMINATION_LOG") calls=$(cat "$calls")"; exit 1; }
 reset
 rc=0; ( ns() { echo "$*" >> "$calls"; }; apt_wait() { echo apt_wait >> "$calls"; return 0; }
+        purge_unconfigured_nvidia_pkgs() { echo purge_unconfigured_nvidia_pkgs >> "$calls"; }
         eval "$block" ) >/dev/null 2>&1 || rc=$?
-[[ "$rc" -eq 0 && "$(head -n1 "$calls")" == apt_wait && "$(sed -n 2p "$calls")" == "${HOST_PKG_ENV} dpkg --configure -a 2>/dev/null || true" ]] \
+[[ "$rc" -eq 0 && "$(head -n1 "$calls")" == apt_wait && "$(sed -n 2p "$calls")" == purge_unconfigured_nvidia_pkgs \
+   && "$(sed -n 3p "$calls")" == "${HOST_PKG_ENV} dpkg --configure -a 2>/dev/null || true" && "$(sed -n 4p "$calls")" == purge_unconfigured_nvidia_pkgs ]] \
   || { echo "FAIL case5b: rc=$rc calls=$(cat "$calls")"; exit 1; }
 
 # (6) 목록 갱신: 잠금을 기다리지 못하면 apt-get update 없이 1, 사유는 종료 메시지에.
