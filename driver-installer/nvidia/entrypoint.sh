@@ -4,7 +4,7 @@
 # 상세: Host namespace(nsenter)에서 GPU 드라이버를 설치하고, MANAGE_CONTAINER_TOOLKIT=true 일
 #       때만 nvidia-ctk·containerd/docker 런타임도 구성한다. 사전 컴파일 모듈이 동봉돼 있으면
 #       정합성을 fail-closed 로 확인한 뒤 DKMS 대신 그 모듈을 host 에 설치한다.
-# 생성일: 2026-04-17 | 수정일: 2026-12-01
+# 생성일: 2026-04-17 | 수정일: 2026-12-03
 # ============================================================
 set -Eeuo pipefail
 [[ "${DEBUG:-0}" == "1" ]] && set -x
@@ -323,6 +323,9 @@ NVIDIA_CUDA_REPO_BASE="developer.download.nvidia.com/compute/cuda/repos"
 NVIDIA_CUDA_KEYRING="cuda-keyring_1.1-1_all.deb"
 # 이 설치기가 CUDA 키링 패키지를 설치했다는 노드 표식. ubuntu 로 바꾸면 이 표식이 있을 때만 키링 패키지를 지운다(drop_cuda_apt_state).
 NVIDIA_CUDA_KEYRING_MARKER="${MARKER_DIR:-/var/lib/kcloud-operator}/nvidia.cuda-keyring.added"
+# ubuntu 방향 저장소 전환 판정 목록("<패키지>=<dpkg 버전>" 한 줄에 하나)을 남기는 노드 파일. 판정에 쓰는 CUDA 저장소 목록을 저장소 준비가 걷어 내므로,
+# 기존 드라이버 정리 전에 끝난 실행 뒤의 재시도는 이 파일로 판정을 이어받는다(nvidia_repo_switch_pkgs). 정리가 끝나면 purge 블록이 지운다.
+NVIDIA_REPO_SWITCH_PENDING="${MARKER_DIR:-/var/lib/kcloud-operator}/nvidia.repo-switch.pending"
 
 # nvidia_cuda_repo_release: 노드 /etc/os-release 를 CUDA 저장소 디렉터리 이름으로 낸다(22.04 → ubuntu2204, 24.04 → ubuntu2404).
 #   Ubuntu 가 아니거나 VERSION_ID 를 읽지 못하면 빈 출력과 1.
@@ -1005,7 +1008,7 @@ apply_reboot_defer() {
 #   (HOLD_CONFLICT=1)이면 EXIT_HOLD_CONFLICT 로, 저장소 버전 부재(VERSION_UNAVAILABLE=1)면 EXIT_VERSION_UNAVAILABLE 로, 그 밖이면 1 로 끝난다.
 #   설치 경로가 사유를 INSTALL_FAIL_MSG 에 남겼으면(CUDA 고정 패키지 설치 실패·설치 버전 불일치·저장소 부재 등) 그 문장을 쓴다. 재부팅 유예
 #   (apply_reboot_defer)가 정상 종료로 끝나지 않은 경우에만 오며, hold 충돌·저장소 부재는 PIN_FAILED 가 유예를 막으므로 항상 여기서 끝난다. 단위 시험이 하위 셸에서
-#   종료 상태와 종료 메시지를 확인할 수 있도록 가드 앞에 둔다. 호출부는 "모든 후보 실패" 분기 한 곳이다.
+#   종료 상태와 종료 메시지를 확인할 수 있도록 가드 앞에 둔다. 호출부는 "모든 후보 실패" 분기와 저장소 전환 정리의 hold 검사(HOLD_CONFLICT=1) 두 곳이다.
 exit_install_failed() {
   if [[ "${HOLD_CONFLICT:-0}" == "1" ]]; then
     write_termination_message "${HOLD_CONFLICT_MSG:-hold 된 호스트 패키지가 드라이버 설치를 막는다}"
@@ -1176,6 +1179,55 @@ purge_egl_leftovers() {
   fi
   log_info "Purging leftover libnvidia-egl packages: ${pkgs}"
   ns "${HOST_PKG_ENV} apt-get purge -y ${pkgs}" || log_warn "libnvidia-egl 잔여 패키지 purge 실패(${pkgs}) — 설치를 계속한다"
+}
+
+# nvidia_repo_switch_pkgs: 정책 계열(DRIVER_VERSION 의 계열 번호)의 설치된 NVIDIA 패키지 가운데 NVIDIA_APT_REPO 가 고르지 않은 저장소의 빌드를
+#   "<패키지>=<dpkg 버전>" 으로 한 줄에 하나 낸다. 실행부는 이 목록이 있으면 계열이 같아도 저장소가 바뀐 것으로 보고 기존 드라이버 purge 경로를 먼저 탄다.
+#   Ubuntu 저장소 빌드와 CUDA 저장소 빌드는 같은 이름의 패키지에 파일을 다르게 나눠 담는다 — Ubuntu 580.178.04 는 /usr/share/nvidia/files.d/
+#   sandboxutils-filelist.json 을 libnvidia-common-580 에, CUDA 빌드(580.159.03-1ubuntu1·580.178.04-1ubuntu1)는 libnvidia-compute-580 에 담고, 어느 쪽도 상대
+#   패키지를 Replaces 로 적지 않는다. apt 가 같은 이름의 패키지를 제자리에서 바꾸면 dpkg 가 그 파일의 덮어쓰기를 거부해 패키지가 반쯤 바뀐 채 남고, 그 뒤
+#   apt 는 의존 오류로 재시도·롤백 설치를 모두 거부한다. 기존 패키지를 먼저 지우면 이 충돌이 생기지 않는다.
+#   빌드의 출처는 버전 문자열 형식이 아니라 apt-cache madison 의 CUDA 저장소 줄(주소에 NVIDIA_CUDA_REPO_BASE)로 가린다 — revision 형식은 계열마다 다르고
+#   (CUDA 580 은 -1ubuntu1, 570·590 은 -0ubuntu1, Ubuntu 전환용 570 은 -0ubuntu1.22.04.1) 앞으로도 지켜진다는 근거가 없다. CUDA 저장소는 옛 버전을 지우지
+#   않으므로 설치 버전이 그 줄에 있으면 CUDA 빌드다. madison 은 저장소 목록만 보고 dpkg 상태 파일은 보지 않는다. 두 저장소가 같은 버전 문자열을
+#   쓰면 같은 빌드로 본다 — 580 의 CUDA 빌드(-1ubuntu1)와 Ubuntu 빌드는 겹치지 않고 590 이상은 이름이 다르며, 겹친 사례는 보지 못했다.
+#     cuda: 설치 버전이 CUDA 저장소 줄에 없다. CUDA 저장소에 정책 버전의 메타패키지(nvidia_pkg_name nvidia-driver)가 없으면(목록 받기 실패, 그 계열이나
+#       버전이 없는 저장소) 판정하지 않는다 — 설치가 어차피 종료 4 로 끝나는데 그 앞에서 깔린 드라이버를 지우지 않는다. 정책 버전의 기준은 설치 경로와
+#       같다: 전체 버전 정책은 epoch 를 뗀 버전이 그 값이거나 "그 값-" 으로 시작(resolve_pinned_pkg_version), 계열만 지정한 정책은 "<계열>." 로
+#       시작(driver_pkg_args).
+#     ubuntu: 설치 버전이 CUDA 저장소 줄에 있다. Ubuntu 저장소의 -updates 는 최신 빌드만 두므로 "고른 저장소에 설치 버전이 없다"로는 평범한 Ubuntu 상향도
+#       전환으로 잘못 본다. CUDA 목록이 있어야 하므로 실행부는 앞선 CUDA 설치가 남긴 소스를 걷어 내기(drop_cuda_apt_state) 전에 부른다. 앞선 실행이 남긴
+#       판정 목록(NVIDIA_REPO_SWITCH_PENDING)에 같은 버전으로 든 패키지도 낸다 — 앞선 실행이 소스를 걷어 내고 목록을 갱신한 뒤 기존 드라이버 정리 전에
+#       끝났으면(hold 종료 3, 잠금·purge 잔여 종료 1, 정책 버전 부재) 이 실행에는 CUDA 목록이 없다.
+#   대상은 이름에 nvidia 가 들고 업스트림 계열이 정책 계열이며 설치(설정 미완료 포함, 설정 파일만 남은 rc 제외)된 패키지다. 버전 고정 패키지
+#   nvidia-driver-pinning-* 는 파일 충돌이 없고 저장소 준비·고정 설치가 다루므로 뺀다(ubuntu 는 drop_cuda_apt_state 가 지워 purge 목록에 남으면 apt 가
+#   그 이름을 찾지 못한다). madison 은 apt 목록을 읽으므로 잠금을 기다린다. 정책이 계열 번호로 시작하지 않거나 대상이 없거나 조회가 실패하면 빈 출력. 늘 0.
+nvidia_repo_switch_pkgs() {
+  local major="${DRIVER_VERSION:-}" full="" inst mad cuda=0 pend=""
+  major="${major%%.*}"
+  [[ "${major}" =~ ^[0-9]+$ ]] || return 0
+  [[ ! "${DRIVER_VERSION}" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || full="${DRIVER_VERSION}"
+  [[ "${NVIDIA_APT_REPO:-ubuntu}" != "cuda" ]] || cuda=1
+  inst="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package} \${Version}\n' 2>/dev/null" | awk -v m="${major}." '
+    index(tolower($2), "nvidia") && $2 !~ /^nvidia-driver-pinning-/ && substr($1, 2, 1) !~ /^[nc]$/ && !seen[$2]++ {
+      v = $3; sub(/^[0-9]+:/, "", v); if (index(v, m) == 1) print $2 "=" $3 }')" || inst=""
+  [[ -n "${inst}" ]] || return 0
+  [[ "${cuda}" == "1" ]] || pend="$(ns "cat '${NVIDIA_REPO_SWITCH_PENDING}' 2>/dev/null" | paste -sd' ' -)" || pend=""
+  apt_wait || return 0
+  mad="$(ns "apt-cache madison $(nvidia_pkg_name nvidia-driver "${major}") $(sed 's/=.*//' <<< "${inst}" | paste -sd' ' -)" 2>/dev/null)" || true
+  awk -F'|' -v cuda="${cuda}" -v base="${NVIDIA_CUDA_REPO_BASE}" -v meta="$(nvidia_pkg_name nvidia-driver "${major}")" -v full="${full}" -v series="${major}." -v pend=" ${pend} " '
+    NR == FNR { if ($0 != "") want[++n] = $0; next }
+    index($3, base) {
+      p = $1; v = $2; gsub(/[ \t]/, "", p); gsub(/[ \t]/, "", v); cudaver[p "=" v] = 1
+      u = v; sub(/^[0-9]+:/, "", u)
+      if (p == meta && (full == "" ? index(u, series) == 1 : ((u "") == full || index(u, full "-") == 1))) listed = 1
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (cuda == 1) { if (listed && !(want[i] in cudaver)) print want[i] }
+        else if (want[i] in cudaver || index(pend, " " want[i] " ")) print want[i]
+      }
+    }' <(printf '%s\n' "${inst}") <(printf '%s\n' "${mad}")
 }
 
 # nvidia_unconfigured_pkgs [<상태>]: 이름에 nvidia 가 든 패키지(기존 메이저 purge 와 같은 이름 범위) 가운데 설정이 끝나지 않은 것을 "<패키지>=<dpkg 버전>"
@@ -1679,11 +1731,22 @@ apt_update
 apt_install --no-upgrade ubuntu-drivers-common jq curl gnupg ca-certificates software-properties-common build-essential dkms || true
 
 # 드라이버 패키지 저장소(NVIDIA_APT_REPO). CUDA 저장소를 준비하지 못하면 설치하지 않고 사유를 남긴다.
+# 설치된 드라이버가 다른 저장소의 빌드인지(nvidia_repo_switch_pkgs)는 CUDA 저장소 목록이 있을 때 판정한다 — ubuntu 는 앞선 CUDA 설치가 남긴 소스를
+# 걷어 내기 전(위 목록 갱신의 목록), cuda 는 CUDA 저장소를 더하고 목록을 갱신한 뒤. 아래 기존 드라이버 purge 조건이 이 목록을 읽는다.
+REPO_SWITCH_PKGS=""
+[[ "${NVIDIA_APT_REPO:-ubuntu}" == "cuda" ]] || REPO_SWITCH_PKGS="$(nvidia_repo_switch_pkgs)"
+# ubuntu 판정은 노드 파일(NVIDIA_REPO_SWITCH_PENDING)에도 남긴다 — 아래 저장소 준비가 CUDA 키링을 지우고 목록 갱신이 CUDA 목록을 지우므로, 이 실행이
+# 기존 드라이버 정리 전에 끝나면 다음 실행은 CUDA 줄로 판정하지 못하고 이 파일로 이어받는다. cuda 는 아래에서 판정하므로 여기서는 목록이 비어 있다.
+if [[ -n "${REPO_SWITCH_PKGS}" ]]; then
+  ns "mkdir -p '${NVIDIA_REPO_SWITCH_PENDING%/*}' && printf '%s\n' ${REPO_SWITCH_PKGS//$'\n'/ } > '${NVIDIA_REPO_SWITCH_PENDING}'" \
+    || log_warn "저장소 전환 판정 목록(${NVIDIA_REPO_SWITCH_PENDING}) 쓰기 실패 — 이 실행이 기존 드라이버 정리 전에 끝나면 다음 실행은 판정하지 못할 수 있다"
+fi
 if ! setup_driver_apt_source; then
   write_termination_message "${INSTALL_FAIL_MSG:-드라이버 패키지 저장소 준비 실패}"
   exit 1
 fi
 apt_update
+[[ "${NVIDIA_APT_REPO:-ubuntu}" != "cuda" ]] || REPO_SWITCH_PKGS="$(nvidia_repo_switch_pkgs)"
 
 # --- KERNEL HEADERS & MODULES ---
 log_info "Checking kernel headers and modules for ${CURRENT_KERNEL}"
@@ -1780,10 +1843,62 @@ if [[ -n "${EXISTING_VER}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && -n "${DRIVER
   fi
 fi
 
-if [[ -n "${EXISTING_VER}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && "${EXISTING_MAJOR}" != "${DESIRED_MAJOR}" ]]; then
+# 저장소 전환 정리 전 정책 버전 확인: ubuntu 는 판정(nvidia_repo_switch_pkgs)이 정책 버전을 보지 않는다 — 판정은 PPA 를 더하기 전의 목록으로 하므로 PPA 에만
+# 있는 버전을 가리지 못한다. 목록을 갱신한 여기서 설치 경로와 같은 함수(driver_pkg_args)로 정책 버전이 고른 저장소에 있는지 보고, 없으면 정리하지 않는다 —
+# 설치가 정책 버전 부재로 끝나는데 그 앞에서 깔린 드라이버를 지우지 않는다(cuda 는 판정이 같은 규칙으로 본다).
+if [[ -n "${REPO_SWITCH_PKGS}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && "${NVIDIA_APT_REPO:-ubuntu}" != "cuda" ]] \
+    && ! PIN_LOOKUP_QUIET=1 driver_pkg_args "$(nvidia_pkg_name nvidia-driver "${DESIRED_MAJOR}")"; then
+  log_warn "정책 버전 ${DRIVER_VERSION} 의 $(nvidia_pkg_name nvidia-driver "${DESIRED_MAJOR}") 가 NVIDIA_APT_REPO=ubuntu 저장소에 없어 다른 저장소 빌드(${REPO_SWITCH_PKGS//$'\n'/ })를 정리하지 않는다"
+  REPO_SWITCH_PKGS=""
+fi
+
+# 기존 드라이버를 감지하지 못했어도(모듈 미로드, nvidia-driver-* 패키지 없음) 저장소가 바뀐 패키지가 있으면 정리한다 — 감지하지 못한 실행은 앞의 설치
+# 건너뛰기 판정에 걸리지 않아 설치가 어차피 진행된다. 그때 계열 번호는 정책 계열이다(판정 목록은 정책 계열 패키지뿐이다).
+if [[ "${SKIP_DRIVER_INSTALL:-0}" != "1" && ( ( -n "${EXISTING_VER}" && "${EXISTING_MAJOR}" != "${DESIRED_MAJOR}" ) || -n "${REPO_SWITCH_PKGS}" ) ]]; then
   # 기존 메이저 버전 추출
-  OLD_MAJOR="${EXISTING_VER%%.*}"
-  log_info "Purging existing NVIDIA driver ${EXISTING_VER} (major: ${OLD_MAJOR})"
+  OLD_MAJOR="${EXISTING_MAJOR:-${DESIRED_MAJOR}}"
+  # 계열이 같아도 설치된 드라이버가 NVIDIA_APT_REPO 와 다른 저장소의 빌드면(nvidia_repo_switch_pkgs) 같은 정리를 먼저 한다 — 제자리 교체는 두 빌드 사이의
+  # 파일 이동을 dpkg 가 거부해 패키지가 반쯤 바뀐 채 남는다. 그 패키지 이름도 아래 purge 목록에 더한다(590 이상 CUDA 빌드는 이름에 계열 번호가 없다).
+  [[ -z "${REPO_SWITCH_PKGS}" ]] \
+    || log_info "설치된 패키지(${REPO_SWITCH_PKGS//$'\n'/ })가 NVIDIA_APT_REPO=${NVIDIA_APT_REPO:-ubuntu} 와 다른 저장소의 빌드다 — 계열이 같아도 저장소가 바뀐 것으로 보고 기존 드라이버를 정리한다"
+  log_info "Purging existing NVIDIA driver ${EXISTING_VER:-(not detected)} (major: ${OLD_MAJOR})"
+
+  # purge 목록: 이름에 nvidia 와 옛 계열 번호가 든 패키지 전부(libnvidia-* 포함)와 저장소가 바뀐 패키지. apt 는 이 목록에 의존하는 설치된 패키지도 함께
+  # 지운다 — 실제로 지운 패키지는 아래 apt-get purge 출력의 REMOVED 목록에 남는다.
+  # 저장소가 바뀐 경우에는 판정 계열(정책 계열)의 NVIDIA 드라이버 세트도 더한다 — 이름에 nvidia 가 들고 업스트림 버전이 그 계열인 설치 패키지로, 기준은
+  # nvidia_repo_switch_pkgs 의 대상과 같다. 이름에 계열 번호가 없는 CUDA 빌드 nvidia-persistenced·nvidia-modprobe·nvidia-settings(580.159.03-1ubuntu1)가
+  # 여기서 든다. 반쯤 바뀐 노드처럼 의존 오류가 이미 있는 노드에서는 apt 가 목록 밖 패키지를 함께 지우지 않고 purge 전체를 거부한다 — CUDA 빌드
+  # nvidia-persistenced 는 가상 패키지 libnvidia-cfg1(libnvidia-cfg1-580 이 제공)에 의존한다. 드라이버 버전을 따르지 않는 nvidia 패키지(container toolkit 1.x,
+  # libnvidia-egl-*, Ubuntu 저장소 nvidia-settings 510)는 버전이 달라 들지 않는다.
+  PURGE_PKGS="$( { ns "dpkg-query -W -f='\${Package}\n' 2>/dev/null" | grep -i nvidia | grep "${OLD_MAJOR}"; sed -n 's/=.*//p' <<< "${REPO_SWITCH_PKGS}"
+      [[ -z "${REPO_SWITCH_PKGS}" ]] || ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package} \${Version}\n' 2>/dev/null" | awk -v m="${DESIRED_MAJOR}." '
+        index(tolower($2), "nvidia") && substr($1, 2, 1) !~ /^[nc]$/ { v = $3; sub(/^[0-9]+:/, "", v); if (index(v, m) == 1) print $2 }'; } \
+    | sort -u | paste -sd' ' -)" || true
+  # 저장소가 바뀐 경우 purge 목록에 hold 된 패키지가 있으면 rmmod·purge 없이 끝낸다. apt 는 (--allow-change-held-packages 없이) purge 전체를 거부하고,
+  # 그 뒤의 설치가 hold 되지 않은 패키지만 제자리에서 바꿔 반쯤 바뀐 상태를 다시 만든다. hold 는 바꾸지 않는다(purge_unconfigured_nvidia_pkgs 와 같다).
+  if [[ -n "${REPO_SWITCH_PKGS}" && -n "${PURGE_PKGS}" ]]; then
+    PURGE_HELD="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package}\n' ${PURGE_PKGS} 2>/dev/null" \
+      | awk 'substr($1, 1, 1) == "h" && !seen[$2]++ { print $2 }' | paste -sd' ' -)" || true
+    if [[ -n "${PURGE_HELD}" ]]; then
+      HOLD_CONFLICT_MSG="hold 된 패키지(${PURGE_HELD})가 기존 드라이버 정리를 막는다 — 설치된 드라이버가 NVIDIA_APT_REPO=${NVIDIA_APT_REPO:-ubuntu} 와 다른 저장소의 빌드라 지운 뒤 설치해야 하는데 hold 는 바꾸지 않는다(기존 드라이버는 그대로 둔다) — 노드에서 apt-mark showhold 로 확인하고, hold 를 풀지는 노드 이미지 관리자가 정한다(apt-mark unhold ${PURGE_HELD})"
+      log_error "${HOLD_CONFLICT_MSG}"
+      HOLD_CONFLICT=1
+      exit_install_failed
+    fi
+  fi
+  if ! apt_wait; then
+    write_termination_message "${APT_WAIT_MSG:-apt/dpkg 잠금 대기 실패} — 기존 드라이버를 정리하지 못했다"
+    exit 1
+  fi
+  # 저장소가 바뀐 경우 purge 를 먼저 모의 실행(-s)해 apt 가 거부하면 모듈을 내리지 않고 끝낸다 — 의존 오류 같은 거부는 실행마다 같아, rmmod 뒤에 알면
+  # 드라이버만 내린 채 같은 시도를 되풀이한다. 모의 실행은 dpkg 중단 상태를 보지 않으므로 아래 잔여 검사는 그대로 둔다.
+  if [[ -n "${REPO_SWITCH_PKGS}" && -n "${PURGE_PKGS}" ]] && ! PURGE_SIM="$(ns "LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s -y purge ${PURGE_PKGS}")"; then
+    printf '%s\n' "${PURGE_SIM}"
+    REPO_SWITCH_FAIL="apt 가 기존 드라이버 패키지 purge(${PURGE_PKGS})를 모의 실행에서 거부한다 — 모듈을 내리지 않고 설치하지 않는다. install Job 로그의 apt 출력에서 거부 사유를 확인한다"
+    log_error "${REPO_SWITCH_FAIL}"
+    write_termination_message "${REPO_SWITCH_FAIL}"
+    exit 1
+  fi
 
   # driver-manager initContainer가 이미 모듈을 해제했는지 확인
   if ns "lsmod | grep -q '^nvidia '"; then
@@ -1796,10 +1911,33 @@ if [[ -n "${EXISTING_VER}" && "${SKIP_DRIVER_INSTALL:-0}" != "1" && "${EXISTING_
     log_info "nvidia 모듈 이미 해제됨 (driver-manager initContainer)"
   fi
 
-  # 기존 버전의 모든 nvidia 패키지 제거 (libnvidia-* 포함)
-  log_info "Purging all nvidia packages with major version ${OLD_MAJOR}"
+  # 저장소가 바뀐 패키지는 계열 번호 패키지와 같은 명령으로 지운다 — apt 는 결과 상태에 의존 오류가 남는 제거를 거부하므로, 반쯤 바뀐 노드(두 빌드가 섞여
+  # 서로의 의존을 채우지 못함)는 섞인 패키지를 한 번에 지워야 정리된다.
+  log_info "Purging all nvidia packages with major version ${OLD_MAJOR}: ${PURGE_PKGS:-(none)}"
+  if [[ -n "${PURGE_PKGS}" ]] && ! ns "${HOST_PKG_ENV} apt-get purge -y ${PURGE_PKGS}"; then
+    log_warn "기존 드라이버 패키지 purge 실패 — 위 apt 출력에 사유가 있다"
+  fi
+  # 저장소가 바뀐 패키지(같은 버전)가 남았거나 남았는지 확인하지 못하면 설치하지 않는다 — 제자리 설치는 두 빌드 사이의 파일 충돌로 패키지를 반쯤 바뀐 채
+  # 남긴다. 종료 1 이라 operator 가 install Job 을 다시 시도한다.
+  if [[ -n "${REPO_SWITCH_PKGS}" ]]; then
+    REPO_SWITCH_FAIL=""
+    if ! REPO_SWITCH_LEFT="$(ns "dpkg-query -W -f='\${db:Status-Abbrev} \${Package} \${Version}\n' 2>/dev/null" \
+        | awk -v want=" ${REPO_SWITCH_PKGS//$'\n'/ } " 'substr($1, 2, 1) !~ /^[nc]$/ && index(want, " " $2 "=" $3 " ") && !seen[$2]++ { print $2 "=" $3 }' \
+        | paste -sd' ' -)"; then
+      REPO_SWITCH_FAIL="기존 드라이버 purge 뒤 dpkg 상태를 조회하지 못해 저장소가 바뀐 패키지가 지워졌는지 확인하지 못했다"
+    elif [[ -n "${REPO_SWITCH_LEFT}" ]]; then
+      REPO_SWITCH_FAIL="저장소가 바뀐 패키지(${REPO_SWITCH_LEFT})가 기존 드라이버 purge 뒤에도 남아 있다"
+    fi
+    if [[ -n "${REPO_SWITCH_FAIL}" ]]; then
+      REPO_SWITCH_FAIL+=" — 제자리 설치는 두 빌드 사이의 파일 충돌로 패키지를 반쯤 바뀐 채 남기므로 설치하지 않는다. install Job 로그의 apt 출력에서 거부 사유를 확인한다"
+      log_error "${REPO_SWITCH_FAIL}"
+      write_termination_message "${REPO_SWITCH_FAIL}"
+      exit 1
+    fi
+    # 정리가 끝났으므로 다음 실행이 이어받을 판정 목록을 지운다.
+    ns "rm -f '${NVIDIA_REPO_SWITCH_PENDING}'" || true
+  fi
   ns "bash -lc '
-    ${HOST_PKG_ENV} apt-get purge -y \$(dpkg-query -W -f=\"\\\${Package}\\n\" 2>/dev/null | grep -i nvidia | grep \"${OLD_MAJOR}\") 2>/dev/null || true
     ${HOST_PKG_ENV} apt-get purge -y \$(dpkg-query -W -f=\"\\\${Package}\\n\" 2>/dev/null | grep -i \"linux-modules-nvidia.*${OLD_MAJOR}\") 2>/dev/null || true
     dkms remove nvidia/${OLD_MAJOR} --all 2>/dev/null || true
     depmod -a 2>/dev/null || true

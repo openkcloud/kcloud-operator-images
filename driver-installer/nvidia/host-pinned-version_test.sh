@@ -4,7 +4,7 @@
 # 상세: 발행 이미지는 Dockerfile.v17 의 INSTALL_METHOD=hostnamespace 로 이 경로를 탄다. ns·
 #       apt_wait 를 가짜 함수로 두고 실제 install_driver_pkg_on_host 를 source 해 부른다
 #       (복사본이 아니다). docker·컨테이너·host 접촉 없이 도는 순수 bash 시험이다.
-# 생성일: 2026-10-06 | 수정일: 2026-11-29
+# 생성일: 2026-10-06 | 수정일: 2026-12-02
 # ============================================================
 # shellcheck disable=SC2034
 # 파일 전체에 적용 — DRIVER_VERSION 대입은 source 한 entrypoint.sh 의 함수가 전역으로
@@ -490,7 +490,7 @@ LOADED=""; detect_existing_driver_version
 [[ -z "$EXISTING_FLAVOR" ]] || { echo "FAIL case44b: 모듈 미로드인데 계열=[$EXISTING_FLAVOR]"; exit 1; }
 ns() { ns_default "$@"; }
 # (44c) 실행부의 같은 버전 건너뛰기·다운그레이드 가드: 실제 블록을 뽑아 돌린다(driver_healthy·ver_gt 는 가드 뒤 정의라 가짜).
-blk44="$(sed -n '/^# If requested version matches existing, skip driver install$/,/^if \[\[ -n "\${EXISTING_VER}" && "\${SKIP_DRIVER_INSTALL:-0}" != "1" && "\${EXISTING_MAJOR}" != "\${DESIRED_MAJOR}" \]\]; then$/p' "$here/entrypoint.sh" | sed '$d')"
+blk44="$(sed -n '/^# If requested version matches existing, skip driver install$/,/^# 저장소 전환 정리 전 정책 버전 확인: /p' "$here/entrypoint.sh" | sed '$d')"
 [[ "$blk44" == *"DOWNGRADE GUARD"* ]] || { echo "FAIL case44c: 실행부 블록을 못 뽑았다"; exit 1; }
 skip44() {   # $1 정책 DRIVER_VERSION, $2 NVIDIA_MODULE_FLAVOR, $3 로드된 버전, $4 로드된 계열, $5 앞선 SKIP_DRIVER_INSTALL → 결과 SKIP_DRIVER_INSTALL
   ( DRIVER_VERSION="$1"; NVIDIA_MODULE_FLAVOR="$2"; EXISTING_VER="$3"; EXISTING_FLAVOR="$4"; SKIP_DRIVER_INSTALL="${5:-0}"; ALLOW_DOWNGRADE=false

@@ -5,7 +5,7 @@
 #       컨테이너에서 실측한 원문(A 간접 의존, B 목록에 hold 패키지, N hold 없음)이다. 가드 뒤에 정의된
 #       install_and_activate_driver 본문과 실행부의 설치 블록은 sed 로 뽑아 실제 코드를 실행한다 — 글자 확인만으로는
 #       반환값·종료 코드를 바꾸는 변경을 잡지 못한다. 사례별 범위는 각 사례 머리 주석(M·14 포함)에 있다.
-# 생성일: 2026-10-27 | 수정일: 2026-11-29
+# 생성일: 2026-10-27 | 수정일: 2026-12-02
 # ============================================================
 # shellcheck disable=SC2034
 # 파일 전체에 적용 — 전역 대입(DRIVER_VERSION·TERMINATION_LOG 등)은 source 한 함수가 읽는다.
@@ -146,11 +146,12 @@ install_from_candidates >/dev/null 2>&1
   || { echo "FAIL case10a: HOLD=$HOLD_CONFLICT PIN=$PIN_FAILED OK=$INSTALL_SUCCESS"; exit 1; }
 [[ "$(wc -l < "$calls" | tr -d ' ')" == "1" ]] || { echo "FAIL case10b: 후보 $(wc -l < "$calls")개 시도"; exit 1; }
 
-# (11) 실행부 형상: 종료 함수 호출 한 곳, 종료 코드 3 은 그 함수 안 한 곳, DKMS 오해 문구 제거, hold 를 바꾸는 토큰 없음.
-#      동작은 (12)~(14) 가 실행으로 확인한다. 여기서는 호출 지점과 exit 지점이 늘거나 사라지지 않는 것만 글자로 고정한다.
+# (11) 실행부 형상: 종료 함수 호출 두 곳("모든 후보 실패" 분기, 저장소 전환 정리의 hold 검사), 종료 코드 3 은 그 함수 안 한 곳, DKMS 오해 문구 제거,
+#      hold 를 바꾸는 토큰 없음. 동작은 (12)~(14) 와 repo-switch-purge_test.sh 가 실행으로 확인한다. 여기서는 호출 지점과 exit 지점이 늘거나 사라지지
+#      않는 것만 글자로 고정한다.
 fn="$(sed -n '/^exit_install_failed() {$/,/^}$/p' "$ep")"
-[[ "$(grep -cE '^[[:space:]]+exit_install_failed[[:space:]]*$' "$ep")" == "1" ]] \
-  || { echo "FAIL case11a: 실행부의 exit_install_failed 호출이 한 곳이 아니다"; exit 1; }
+[[ "$(grep -cE '^[[:space:]]+exit_install_failed[[:space:]]*$' "$ep")" == "2" ]] \
+  || { echo "FAIL case11a: 실행부의 exit_install_failed 호출이 두 곳이 아니다"; exit 1; }
 [[ "$(grep -cF 'exit "${EXIT_HOLD_CONFLICT}"' "$ep")" == "1" && "$(grep -cF 'exit "${EXIT_HOLD_CONFLICT}"' <<< "$fn")" == "1" ]] \
   || { echo "FAIL case11b: exit \"\${EXIT_HOLD_CONFLICT}\" 가 exit_install_failed 안의 한 곳이 아니다"; exit 1; }
 grep -q 'please inspect DKMS logs above' "$ep" && { echo "FAIL case11c: DKMS 문구가 남았다"; exit 1; }
