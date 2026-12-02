@@ -1,4 +1,4 @@
-<!-- README.md: kcloud-operator-images 저장소 안내 — 이미지 목록, 벤더 산출물 처리, 릴리스, 발행 절차, 로컬 빌드 | 생성일: 2026-09-10 | 수정일: 2026-11-27 -->
+<!-- README.md: kcloud-operator-images 저장소 안내 — 이미지 목록, 벤더 산출물 처리, 릴리스, 발행 절차, 로컬 빌드 | 생성일: 2026-09-10 | 수정일: 2026-12-02 -->
 
 # kcloud-operator-images
 
@@ -9,16 +9,16 @@
 | 이미지 | 디렉터리 | 역할 | 태그 형태 | 현재 태그 |
 |---|---|---|---|---|
 | `kcloud-host-exec` | `kcloud-host-exec/` | operator 가 호스트에서 명령을 대신 실행할 때 쓰는 hostPID Job 이미지입니다. `alpine` 에 `nsenter` 만 더했습니다. MIG 관측과 적용, 노드 재부팅이 이 이미지를 공유합니다. | `vX.Y.Z` | `v0.1.0` |
-| `kcloud-node-manager` | `node-device-detector/` | 전 노드에서 상시 실행되는 비특권 감지 에이전트입니다. PCI 장치, 드라이버 버전, MIG 상태를 스캔해 `NodeDeviceReport` 리소스에 기록하고, 장치가 있는 노드에 `kcloud.ai/<벤더>.present` 라벨을 붙입니다. | `X.Y.Z` | `0.6.21` |
-| `nvidia-driver-ds` | `driver-installer/nvidia/` | NVIDIA 드라이버 설치기입니다. 빌드 파일은 `Dockerfile.v17` 입니다. 이미지에 NVIDIA 패키지를 담지 않습니다(설치는 노드 apt). | `vN` | `v9` |
-| `furiosa-driver-ds` | `driver-installer/furiosa/` | Furiosa Warboy 와 RNGD 공용 드라이버 설치기입니다. | `vN` | `v4` |
-| `tenstorrent-driver-ds` | `driver-installer/tenstorrent/` | Tenstorrent tt-kmd 드라이버 설치기입니다. 태그의 앞부분이 내장한 tt-kmd 소스의 버전입니다. | `<kmd 버전>-vN` | `2.11.0-v1` |
+| `kcloud-node-manager` | `node-device-detector/` | 전 노드에서 상시 실행되는 비특권 감지 에이전트입니다. PCI 장치, 드라이버 버전, MIG 상태를 스캔해 `NodeDeviceReport` 리소스에 기록하고, 장치가 있는 노드에 `kcloud.ai/<벤더>.present` 라벨을 붙입니다. | `X.Y.Z` | `0.6.22` |
+| `nvidia-driver-ds` | `driver-installer/nvidia/` | NVIDIA 드라이버 설치기입니다. 빌드 파일은 `Dockerfile.v17` 입니다. 이미지에 NVIDIA 패키지를 담지 않습니다(설치는 노드 apt). | `vN` | `v10` |
+| `furiosa-driver-ds` | `driver-installer/furiosa/` | Furiosa Warboy 와 RNGD 공용 드라이버 설치기입니다. | `vN` | `v5` |
+| `tenstorrent-driver-ds` | `driver-installer/tenstorrent/` | Tenstorrent tt-kmd 드라이버 설치기입니다. 태그의 앞부분이 내장한 tt-kmd 소스의 버전입니다. | `<kmd 버전>-vN` | `2.11.0-v2` |
 | `kcloud-tt-device-plugin` | `tenstorrent-device-plugin/` | Tenstorrent Blackhole 용 Kubernetes device plugin 입니다. `tenstorrent.com/blackhole` 리소스를 광고합니다. | `vX.Y.Z` | `v0.1.0` |
 | `furiosa-exporter` | `furiosa-exporter/` | Furiosa NPU 지표를 Prometheus 형식으로 내보내는 exporter 입니다. 차트 기본값은 비활성입니다. | `X.Y.Z` | `0.4.0` |
 | `generic-device-plugin` | `generic-device-plugin/` | `AcceleratorDescriptor` 로 기술한 장치를 device plugin 으로 노출하는 범용 backend 입니다. operator 가 descriptor 를 적용할 때 배포합니다. | `vN` | `v3` |
 | `generic-dra-driver` | `generic-dra-driver/` | `AcceleratorDescriptor` 로 기술한 장치를 DRA 로 노출하는 범용 backend 입니다. operator 가 descriptor 를 적용할 때 배포합니다. | `vN` | `v2` |
 
-태그 형태는 operator 차트의 `values.yaml` 이 참조하는 값을 따르고, 현재 태그는 kcloud-operator 0.8.4 세트가 쓰는 값입니다. 이미지마다 태그가 따로 있으며, 저장소 Release 번호는 [릴리스](#릴리스) 절에서 설명하는 이미지 태그 묶음입니다.
+태그 형태는 operator 차트의 `values.yaml` 이 참조하는 값을 따르고, 현재 태그는 kcloud-operator 0.8.5 세트가 쓰는 값입니다. 이미지마다 태그가 따로 있으며, 저장소 Release 번호는 [릴리스](#릴리스) 절에서 설명하는 이미지 태그 묶음입니다.
 
 ## 벤더 산출물 처리
 

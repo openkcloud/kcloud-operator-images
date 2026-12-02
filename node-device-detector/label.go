@@ -2,7 +2,7 @@
 // label.go: node-agent NFD/GFD 라벨링 능력
 // 상세: Snapshot 으로부터 kcloud.ai/* 와 NFD pci-present 라벨을 계산해 노드에 patch 한다.
 // kcloud.ai/* 는 완전 재조정(add/update/remove)하고, NFD 는 충돌 회피를 위해 add/update-only 다.
-// 생성일: 2026-07-16 | 수정일: 2026-11-03
+// 생성일: 2026-07-16 | 수정일: 2026-12-02
 // ============================================================
 package main
 
